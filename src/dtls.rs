@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::crypto::Fingerprint;
 use crate::crypto::Sha256Provider;
-use crate::crypto::dtls::{DtlsCert, DtlsOutput, ProtocolVersion};
+use crate::crypto::dtls::{DtlsCert, DtlsOutput, ProtocolVersion, SrtpProfile};
 use crate::crypto::dtls::{DtlsInstance, DtlsProvider, DtlsVersion};
 use crate::crypto::{CryptoError, DtlsError};
 use crate::io::DatagramSend;
@@ -61,9 +61,10 @@ impl Dtls {
         now: Instant,
         dtls_version: DtlsVersion,
         mtu: RangeInclusive<usize>,
+        srtp_profiles: &[SrtpProfile],
     ) -> Result<Self, DtlsError> {
         let instance = dtls_provider
-            .new_dtls(cert, now, dtls_version, Some(*mtu.start()))
+            .new_dtls(cert, now, dtls_version, Some(*mtu.start()), srtp_profiles)
             .map_err(DtlsError::CryptoError)?;
 
         // Compute fingerprint from the certificate DER bytes
@@ -210,9 +211,11 @@ impl Dtls {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+
     use super::*;
 
-    fn new_dtls(now: Instant, version: DtlsVersion) -> Dtls {
+    fn new_dtls(now: Instant, version: DtlsVersion, srtp_profiles: &[SrtpProfile]) -> Dtls {
         let provider = crate::crypto::test_default_provider();
         let cert = provider.dtls_provider.generate_certificate().unwrap();
         Dtls::new(
@@ -222,13 +225,14 @@ mod tests {
             now,
             version,
             1200..=1500,
+            srtp_profiles,
         )
         .unwrap()
     }
 
     #[test]
     fn input_before_initialization_would_block() {
-        let mut dtls = new_dtls(Instant::now(), DtlsVersion::Dtls12);
+        let mut dtls = new_dtls(Instant::now(), DtlsVersion::Dtls12, SrtpProfile::ALL);
         let err = dtls.handle_input(b"application data").unwrap_err();
         assert!(is_would_block(&err));
     }
@@ -274,8 +278,8 @@ mod tests {
         }
 
         let now = Instant::now();
-        let mut client = new_dtls(now, DtlsVersion::Auto);
-        let mut server = new_dtls(now, DtlsVersion::Dtls12);
+        let mut client = new_dtls(now, DtlsVersion::Auto, SrtpProfile::ALL);
+        let mut server = new_dtls(now, DtlsVersion::Dtls12, SrtpProfile::ALL);
         client.set_active(true);
         server.set_active(false);
         client.handle_timeout(now).unwrap();
@@ -310,5 +314,134 @@ mod tests {
         client.close().unwrap();
         let err = client.handle_input(data).unwrap_err();
         assert!(!is_would_block(&err));
+    }
+
+    /// One side of a DTLS handshake and what it reported.
+    struct Side {
+        dtls: Dtls,
+        connected: bool,
+        profile: Option<SrtpProfile>,
+        failed: bool,
+    }
+
+    impl Side {
+        fn new(dtls: Dtls) -> Self {
+            Side {
+                dtls,
+                connected: false,
+                profile: None,
+                failed: false,
+            }
+        }
+    }
+
+    impl fmt::Debug for Side {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Side")
+                .field("connected", &self.connected)
+                .field("profile", &self.profile)
+                .field("failed", &self.failed)
+                .finish()
+        }
+    }
+
+    /// Drives a DTLS 1.2 handshake for a fixed number of rounds, past any error, and returns
+    /// the client and the server.
+    fn run_handshake(
+        client_profiles: &[SrtpProfile],
+        server_profiles: &[SrtpProfile],
+    ) -> [Side; 2] {
+        let now = Instant::now();
+        let mut client = Side::new(new_dtls(now, DtlsVersion::Dtls12, client_profiles));
+        let mut server = Side::new(new_dtls(now, DtlsVersion::Dtls12, server_profiles));
+        client.dtls.set_active(true);
+        server.dtls.set_active(false);
+        // Like `Rtc`, start both clocks, then kick off the OpenSSL backend's ClientHello with an
+        // empty datagram.
+        client.failed |= client.dtls.handle_timeout(now).is_err();
+        server.failed |= server.dtls.handle_timeout(now).is_err();
+        client.failed |= client.dtls.handle_receive(&[]).is_err();
+
+        for _ in 0..20 {
+            exchange(&mut client, &mut server, now);
+            exchange(&mut server, &mut client, now);
+        }
+        [client, server]
+    }
+
+    /// Polls `from` until it is drained and delivers its packets to `to`, recording what each
+    /// side reports.
+    fn exchange(from: &mut Side, to: &mut Side, now: Instant) {
+        from.failed |= from.dtls.handle_timeout(now).is_err();
+        let mut buf = [0; 2048];
+        // The OpenSSL backend reports its timeout before its handshake events, so only a second
+        // timeout in a row means `from` is drained.
+        let mut timeouts_in_a_row = 0;
+        loop {
+            match from.dtls.poll_output(&mut buf) {
+                DtlsOutput::Connected => {
+                    from.connected = true;
+                    timeouts_in_a_row = 0;
+                }
+                DtlsOutput::KeyingMaterial(_, profile) => {
+                    from.profile = Some(profile);
+                    timeouts_in_a_row = 0;
+                }
+                DtlsOutput::Timeout(_) => timeouts_in_a_row += 1,
+                _ => timeouts_in_a_row = 0,
+            }
+            if let Some(packet) = from.dtls.poll_packet() {
+                to.failed |= to.dtls.handle_receive(&packet).is_err();
+            } else if timeouts_in_a_row == 2 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn server_selects_its_preferred_srtp_profile_in_both_roles() {
+        let cheap_first = [
+            SrtpProfile::AES128_CM_SHA1_80,
+            SrtpProfile::AEAD_AES_128_GCM,
+        ];
+
+        // Each server picks the first of its own profiles that the client offered.
+        for (client_profiles, server_profiles, expected) in [
+            (
+                SrtpProfile::ALL,
+                &cheap_first[..],
+                SrtpProfile::AES128_CM_SHA1_80,
+            ),
+            (
+                &cheap_first[..],
+                SrtpProfile::ALL,
+                SrtpProfile::AEAD_AES_128_GCM,
+            ),
+        ] {
+            for side in run_handshake(client_profiles, server_profiles) {
+                assert!(side.connected && !side.failed, "{side:?}");
+                assert_eq!(side.profile, Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_srtp_profiles_fail_the_handshake() {
+        let [client, server] = run_handshake(
+            &[SrtpProfile::AES128_CM_SHA1_80],
+            &[SrtpProfile::AEAD_AES_256_GCM, SrtpProfile::AEAD_AES_128_GCM],
+        );
+
+        // The server refuses, and polling on after the error never reports a connection or keys.
+        assert!(server.failed, "{server:?}");
+        for side in [&client, &server] {
+            assert!(!side.connected && side.profile.is_none(), "{side:?}");
+        }
+
+        // The failed server rejects writes instead of queueing them for a connection that never
+        // comes.
+        let mut server = server;
+        let err = server.dtls.handle_input(b"after failure").unwrap_err();
+        assert!(!is_would_block(&err), "{err}");
     }
 }

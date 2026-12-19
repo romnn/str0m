@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::Rtc;
 use crate::config::DtlsCert;
 use crate::crypto::CryptoProvider;
-use crate::crypto::dtls::DtlsVersion;
+use crate::crypto::dtls::{DtlsVersion, SrtpProfile};
 use crate::format::CodecConfig;
 use crate::format::Vp9PacketizerMode;
 use crate::ice::IceCreds;
@@ -56,6 +56,7 @@ pub struct RtcConfig {
     pub(crate) rtp_mode: bool,
     pub(crate) enable_raw_packets: bool,
     pub(crate) dtls_version: DtlsVersion,
+    pub(crate) srtp_profiles: Vec<SrtpProfile>,
     pub(crate) vp9_packetizer_mode: Vp9PacketizerMode,
     pub(crate) snap_enabled: bool,
     pub(crate) mtu: RangeInclusive<usize>,
@@ -825,6 +826,48 @@ impl RtcConfig {
         self.dtls_version
     }
 
+    /// Set the SRTP protection profiles to negotiate, most preferred first.
+    ///
+    /// As DTLS client, str0m offers exactly these profiles in this order.
+    /// As DTLS server, it selects the first of them that the client offered, and fails the
+    /// handshake when the client offered none of them.
+    /// A repeated profile counts at its first position.
+    ///
+    /// Restricting the list lets a peer with little CPU, which encrypts with
+    /// [`SrtpProfile::AES128_CM_SHA1_80`] more cheaply than with AES-GCM, use it:
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// # use str0m::crypto::dtls::SrtpProfile;
+    /// let config = Rtc::builder().set_srtp_profiles(&[
+    ///     SrtpProfile::AES128_CM_SHA1_80,
+    ///     SrtpProfile::AEAD_AES_128_GCM,
+    /// ]);
+    ///
+    /// assert_eq!(config.srtp_profiles()[0], SrtpProfile::AES128_CM_SHA1_80);
+    /// ```
+    ///
+    /// Defaults to [`SrtpProfile::ALL`]: AES-256-GCM, AES-128-GCM, then AES128_CM_SHA1_80.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `profiles` is empty.
+    pub fn set_srtp_profiles(mut self, profiles: &[SrtpProfile]) -> Self {
+        assert!(!profiles.is_empty(), "srtp profiles must not be empty");
+        self.srtp_profiles.clear();
+        for &profile in profiles {
+            if !self.srtp_profiles.contains(&profile) {
+                self.srtp_profiles.push(profile);
+            }
+        }
+        self
+    }
+
+    /// Get the SRTP protection profiles to negotiate, most preferred first.
+    pub fn srtp_profiles(&self) -> &[SrtpProfile] {
+        &self.srtp_profiles
+    }
+
     /// Set the MTU as a `target..=warn` inclusive range.
     ///
     /// * `*range.start()` is the **target** MTU: the size str0m aims for when
@@ -937,6 +980,7 @@ impl Default for RtcConfig {
             rtp_mode: false,
             enable_raw_packets: false,
             dtls_version: DtlsVersion::Dtls12,
+            srtp_profiles: SrtpProfile::ALL.to_vec(),
             vp9_packetizer_mode: Vp9PacketizerMode::default(),
             snap_enabled: false,
             mtu: DATAGRAM_MTU_TARGET..=DATAGRAM_MTU_WARN,
@@ -1013,6 +1057,29 @@ mod tests {
     #[should_panic(expected = "mtu target")]
     fn set_mtu_panics_on_target_above_max() {
         let _ = RtcConfig::default().set_mtu((DATAGRAM_MTU_TARGET_MAX + 1)..=usize::MAX);
+    }
+
+    #[test]
+    fn set_srtp_profiles_keeps_first_occurrence() {
+        let cfg = RtcConfig::default().set_srtp_profiles(&[
+            SrtpProfile::AES128_CM_SHA1_80,
+            SrtpProfile::AEAD_AES_128_GCM,
+            SrtpProfile::AES128_CM_SHA1_80,
+        ]);
+        assert_eq!(
+            cfg.srtp_profiles(),
+            [
+                SrtpProfile::AES128_CM_SHA1_80,
+                SrtpProfile::AEAD_AES_128_GCM
+            ]
+        );
+        assert_eq!(RtcConfig::default().srtp_profiles(), SrtpProfile::ALL);
+    }
+
+    #[test]
+    #[should_panic(expected = "srtp profiles must not be empty")]
+    fn set_srtp_profiles_panics_on_empty() {
+        let _ = RtcConfig::default().set_srtp_profiles(&[]);
     }
 
     #[test]

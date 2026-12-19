@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use str0m_proto::crypto::CryptoError;
 use str0m_proto::crypto::DtlsVersion;
-use str0m_proto::crypto::dtls::ProtocolVersion;
 use str0m_proto::crypto::dtls::{DtlsCert, DtlsImplError, DtlsInstance, DtlsOutput, DtlsProvider};
+use str0m_proto::crypto::dtls::{ProtocolVersion, SrtpProfile};
 
 // Certificate Generation
 
@@ -91,6 +91,7 @@ impl DtlsProvider for AppleCryptoDtlsProvider {
         now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
+        srtp_profiles: &[SrtpProfile],
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
         let dimpl_cert = DtlsCertificate {
             certificate: cert.certificate.clone(),
@@ -99,7 +100,9 @@ impl DtlsProvider for AppleCryptoDtlsProvider {
 
         // Create a dimpl Config with Apple CommonCrypto crypto provider
         // ICE verifies return routability before DTLS, making server cookies redundant.
-        let mut builder = Config::builder().use_server_cookie(false);
+        let mut builder = Config::builder()
+            .use_server_cookie(false)
+            .srtp_profiles(srtp_profiles);
         if let Some(mtu) = mtu {
             builder = builder.mtu(mtu);
         }

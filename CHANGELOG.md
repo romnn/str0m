@@ -1,5 +1,10 @@
 # Unreleased
 
+  * Add `RtcConfig::set_srtp_profiles` to choose and order the SRTP profiles to negotiate
+  * Pass the SRTP profiles to `DtlsProvider::new_dtls` (breaking)
+  * Report OpenSSL DTLS connected only after the peer certificate and SRTP keys
+  * Reject OpenSSL DTLS writes after a failed handshake instead of queueing them
+
 # 0.26.0
 
   * Follow libWebRTC ICE nominations after NAT rebinding #1168

@@ -180,3 +180,7 @@ required-features = ["examples"]
 [[example]]
 name = "http-post"
 required-features = ["examples"]
+
+# The jetkvm fork builds against the matching dimpl fork checked out next to it.
+[patch.crates-io]
+dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }

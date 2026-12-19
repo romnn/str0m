@@ -158,12 +158,17 @@ pub trait DtlsProvider: CryptoSafe {
     ///
     /// mtu: Backends that can size their record layer according to the provided MTU should do so;
     /// backends that cannot ignore it. `None` means use the backend's default.
+    ///
+    /// srtp_profiles: The SRTP protection profiles to negotiate, most preferred first.
+    /// The list is never empty and holds each profile once.
+    /// A client offers exactly these, and a server selects the first of them the client offered.
     fn new_dtls(
         &self,
         cert: &DtlsCert,
         now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
+        srtp_profiles: &[SrtpProfile],
     ) -> Result<Box<dyn DtlsInstance>, CryptoError>;
 
     /// Whether the provider is used in a test context.

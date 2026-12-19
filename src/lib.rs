@@ -1294,6 +1294,7 @@ impl Rtc {
                 start,
                 config.dtls_version,
                 mtu,
+                &config.srtp_profiles,
             )
             .expect("DTLS to init without problem"),
             dtls_connected: false,

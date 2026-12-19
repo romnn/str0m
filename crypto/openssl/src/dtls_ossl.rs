@@ -93,14 +93,15 @@ struct TlsStream<S> {
     active: Option<bool>,
     state: State<S>,
     keying_mat: Option<(KeyingMaterial, SrtpProfile, Vec<u8>)>,
-    exported: bool,
 }
 
 enum State<S> {
     Init(Ssl, S),
     Handshaking(MidHandshakeSslStream<S>),
+    /// The handshake completed and the peer certificate and SRTP keys were exported.
     Established(SslStream<S>),
-    Empty,
+    /// The handshake or the key export failed; the stream accepts nothing more.
+    Failed,
 }
 
 impl<S> UnwindSafe for State<S> {}
@@ -114,7 +115,6 @@ where
             active: None,
             state: State::Init(ssl, stream),
             keying_mat: None,
-            exported: false,
         }
     }
 
@@ -148,27 +148,19 @@ where
 
     fn handshaken(&mut self) -> Result<&mut SslStream<S>, io::Error> {
         let active = self.is_active().expect("set_active must be called");
-        let v = self.state.handshaken(active)?;
-
-        if !self.exported {
-            let keying_mat = export_srtp_keying_material(v)?;
-            self.exported = true;
-            self.keying_mat = Some(keying_mat);
-        }
-
-        Ok(v)
+        self.state.handshaken(active, &mut self.keying_mat)
     }
 
     fn take_srtp_keying_material(&mut self) -> Option<(KeyingMaterial, SrtpProfile, Vec<u8>)> {
         self.keying_mat.take()
     }
 
-    fn inner_mut(&mut self) -> &mut S {
+    fn inner_mut(&mut self) -> Option<&mut S> {
         match &mut self.state {
-            State::Init(_, s) => s,
-            State::Handshaking(v) => v.get_mut(),
-            State::Established(v) => v.get_mut(),
-            State::Empty => panic!("inner_mut on empty dtls state"),
+            State::Init(_, s) => Some(s),
+            State::Handshaking(v) => Some(v.get_mut()),
+            State::Established(v) => Some(v.get_mut()),
+            State::Failed => None,
         }
     }
 }
@@ -177,15 +169,23 @@ impl<S> State<S>
 where
     S: io::Read + io::Write + UnwindSafe,
 {
-    fn handshaken(&mut self, active: bool) -> Result<&mut SslStream<S>, io::Error> {
+    /// Drives the handshake, and on completion exports the keys into `keying_mat`.
+    ///
+    /// Any failure, including the export, leaves the state [`State::Failed`].
+    fn handshaken(
+        &mut self,
+        active: bool,
+        keying_mat: &mut Option<(KeyingMaterial, SrtpProfile, Vec<u8>)>,
+    ) -> Result<&mut SslStream<S>, io::Error> {
         if let State::Established(v) = self {
             return Ok(v);
         }
 
-        let taken = mem::replace(self, State::Empty);
+        let taken = mem::replace(self, State::Failed);
 
         let result = match taken {
-            State::Empty | State::Established(_) => unreachable!(),
+            State::Established(_) => unreachable!(),
+            State::Failed => return Err(io::Error::other("DTLS handshake failed")),
             State::Init(ssl, stream) => {
                 if active {
                     debug!("Connect");
@@ -201,8 +201,9 @@ where
         match result {
             Ok(v) => {
                 debug!("Established version: {:}", v.ssl().version_str());
-                let _ = mem::replace(self, State::Established(v));
-                self.handshaken(active)
+                *keying_mat = Some(export_srtp_keying_material(&v)?);
+                *self = State::Established(v);
+                self.handshaken(active, keying_mat)
             }
             Err(e) => Err(match e {
                 HandshakeError::WouldBlock(e) => {
@@ -295,8 +296,12 @@ struct OsslDtlsImpl {
 }
 
 impl OsslDtlsImpl {
-    fn new(cert: &DtlsCert, mtu: usize) -> Result<Self, CryptoError> {
-        let context = dtls_create_ctx(cert)?;
+    fn new(
+        cert: &DtlsCert,
+        mtu: usize,
+        srtp_profiles: &[SrtpProfile],
+    ) -> Result<Self, CryptoError> {
+        let context = dtls_create_ctx(cert, srtp_profiles)?;
         let ssl = dtls_ssl_create(&context, mtu)?;
         Ok(OsslDtlsImpl {
             tls: TlsStream::new(ssl, IoBuffer::default()),
@@ -315,8 +320,15 @@ impl OsslDtlsImpl {
         self.tls.is_connected()
     }
 
+    fn is_handshaking(&self) -> bool {
+        self.tls.is_handshaking()
+    }
+
     fn handle_receive(&mut self, m: &[u8]) -> Result<Option<Vec<u8>>, CryptoError> {
-        self.tls.inner_mut().set_incoming(m);
+        let Some(buffer) = self.tls.inner_mut() else {
+            return Err(io::Error::other("DTLS handshake failed").into());
+        };
+        buffer.set_incoming(m);
 
         // Try to complete handshake
         if self.tls.is_handshaking() {
@@ -350,7 +362,7 @@ impl OsslDtlsImpl {
     }
 
     fn poll_datagram(&mut self) -> Option<Vec<u8>> {
-        let x = self.tls.inner_mut().pop_outgoing();
+        let x = self.tls.inner_mut()?.pop_outgoing();
         if let Some(x) = &x {
             trace!("Poll datagram: {}", x.len());
         }
@@ -373,19 +385,19 @@ impl OsslDtlsImpl {
     }
 }
 
-fn dtls_create_ctx(cert: &DtlsCert) -> Result<SslContext, CryptoError> {
+fn dtls_create_ctx(
+    cert: &DtlsCert,
+    srtp_profiles: &[SrtpProfile],
+) -> Result<SslContext, CryptoError> {
     let mut ctx = SslContextBuilder::new(SslMethod::dtls())?;
 
     ctx.set_cipher_list(DTLS_CIPHERS)?;
 
-    let srtp_profiles = {
-        let all: Vec<_> = SrtpProfile::ALL
-            .iter()
-            .map(|&p| srtp_profile_openssl_name(p))
-            .collect();
-        all.join(":")
-    };
-    ctx.set_tlsext_use_srtp(&srtp_profiles)?;
+    let srtp_profiles: Vec<_> = srtp_profiles
+        .iter()
+        .map(|&p| srtp_profile_openssl_name(p))
+        .collect();
+    ctx.set_tlsext_use_srtp(&srtp_profiles.join(":"))?;
 
     let mut mode = SslVerifyMode::empty();
     mode.insert(SslVerifyMode::PEER);
@@ -452,8 +464,12 @@ impl std::fmt::Debug for OsslDtlsInstance {
 }
 
 impl OsslDtlsInstance {
-    pub(super) fn new(cert: &DtlsCert, mtu: usize) -> Result<Self, CryptoError> {
-        let inner = OsslDtlsImpl::new(cert, mtu)?;
+    pub(super) fn new(
+        cert: &DtlsCert,
+        mtu: usize,
+        srtp_profiles: &[SrtpProfile],
+    ) -> Result<Self, CryptoError> {
+        let inner = OsslDtlsImpl::new(cert, mtu, srtp_profiles)?;
         Ok(Self {
             inner,
             pending_packets: VecDeque::new(),
@@ -576,12 +592,6 @@ impl DtlsInstance for OsslDtlsInstance {
             return DtlsOutput::Timeout(timeout);
         }
 
-        // Return connected event
-        if self.inner.is_connected() && !self.connected_emitted {
-            self.connected_emitted = true;
-            return DtlsOutput::Connected;
-        }
-
         // Return peer certificate DER
         if let Some(cert_der) = self.pending_peer_cert.take() {
             if cert_der.len() <= buf.len() {
@@ -601,6 +611,15 @@ impl DtlsInstance for OsslDtlsInstance {
             } else {
                 self.pending_keying_material = Some((km_bytes, profile));
             }
+        }
+
+        // Return connected event, only after the peer certificate and the keys, so the peer is
+        // verified before success is reported.
+        let keys_emitted =
+            self.pending_peer_cert.is_none() && self.pending_keying_material.is_none();
+        if self.inner.is_connected() && keys_emitted && !self.connected_emitted {
+            self.connected_emitted = true;
+            return DtlsOutput::Connected;
         }
 
         // Return close_notify event (after packets so reciprocal alert goes out first)
@@ -631,8 +650,8 @@ impl DtlsInstance for OsslDtlsInstance {
     }
 
     fn send_application_data(&mut self, data: &[u8]) -> Result<usize, DtlsImplError> {
-        // If handshake not complete, queue for later
-        if !self.inner.is_connected() {
+        // Queue until the handshake completes. A failed handshake rejects the write below.
+        if self.inner.is_handshaking() {
             self.queued_app_data.push_back(data.to_vec());
             return Ok(data.len());
         }
@@ -698,10 +717,11 @@ impl DtlsProvider for OsslDtlsProvider {
         _now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
+        srtp_profiles: &[SrtpProfile],
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
         let mtu = mtu.unwrap_or(DATAGRAM_MTU_TARGET);
         match dtls_version {
-            DtlsVersion::Dtls12 => Ok(Box::new(OsslDtlsInstance::new(cert, mtu)?)),
+            DtlsVersion::Dtls12 => Ok(Box::new(OsslDtlsInstance::new(cert, mtu, srtp_profiles)?)),
             _ => Err(CryptoError::Other(
                 "OpenSSL DTLS provider only supports DTLS 1.2 without dimpl. \
                  Enable the openssl-dimpl feature for DTLS 1.3/Auto."
