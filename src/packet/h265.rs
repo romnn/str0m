@@ -1,7 +1,7 @@
 #![allow(clippy::all)]
 #![allow(unused)]
 
-use super::{CodecExtra, Depacketizer, PacketError, Packetizer};
+use super::{CodecExtra, Depacketizer, Fragments, PacketError, Packetizer};
 use arrayvec::ArrayVec;
 use tracing::warn;
 
@@ -1088,36 +1088,30 @@ impl H265FragmentationUnitHeader {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///
 /// Reference: https://datatracker.ietf.org/doc/html/rfc7798#section-4.4.3
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct H265FragmentationUnitPacket {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H265FragmentationUnitPacket<'a> {
     /// payload_header is the header of the H265 packet.
     payload_header: H265NALUHeader,
     /// fu_header is the header of the fragmentation unit
     fu_header: H265FragmentationUnitHeader,
     /// donl is a 16-bit field, that may or may not be present.
     donl: Option<u16>,
-    /// payload of the fragmentation unit.
-    payload: Vec<u8>,
-
-    might_need_donl: bool,
+    /// payload of the fragmentation unit, borrowed from the RTP payload.
+    payload: &'a [u8],
 }
 
-impl H265FragmentationUnitPacket {
-    /// with_donl can be called to specify whether or not DONL might be parsed.
-    /// DONL may need to be parsed if `sprop-max-don-diff` is greater than 0 on the RTP stream.
-    pub fn with_donl(&mut self, value: bool) {
-        self.might_need_donl = value;
-    }
-
-    /// depacketize parses the passed byte slice and stores the result in the
-    /// H265FragmentationUnitPacket this method is called upon.
-    fn depacketize(&mut self, payload: &[u8]) -> Result<(), PacketError> {
+impl<'a> H265FragmentationUnitPacket<'a> {
+    /// parse reads a Fragmentation Unit from an RTP payload without copying its payload.
+    ///
+    /// The DONL is parsed from a start fragment when `might_need_donl` is set, which
+    /// `sprop-max-don-diff` greater than 0 on the RTP stream requires.
+    fn parse(packet: &'a [u8], might_need_donl: bool) -> Result<Self, PacketError> {
         const TOTAL_HEADER_SIZE: usize = H265NALU_HEADER_SIZE + H265FRAGMENTATION_UNIT_HEADER_SIZE;
-        if payload.len() <= TOTAL_HEADER_SIZE {
+        if packet.len() <= TOTAL_HEADER_SIZE {
             return Err(PacketError::ErrShortPacket);
         }
 
-        let payload_header = H265NALUHeader::new(payload[0], payload[1]);
+        let payload_header = H265NALUHeader::new(packet[0], packet[1]);
         if payload_header.f() {
             return Err(PacketError::ErrH265CorruptedPacket);
         }
@@ -1125,24 +1119,25 @@ impl H265FragmentationUnitPacket {
             return Err(PacketError::ErrInvalidH265PacketType);
         }
 
-        let fu_header = H265FragmentationUnitHeader(payload[2]);
-        let mut payload = &payload[3..];
+        let fu_header = H265FragmentationUnitHeader(packet[2]);
+        let mut payload = &packet[3..];
+        let mut donl = None;
 
-        if fu_header.s() && self.might_need_donl {
+        if fu_header.s() && might_need_donl {
             if payload.len() <= 2 {
                 return Err(PacketError::ErrShortPacket);
             }
 
-            let donl = ((payload[0] as u16) << 8) | (payload[1] as u16);
-            self.donl = Some(donl);
+            donl = Some(((payload[0] as u16) << 8) | (payload[1] as u16));
             payload = &payload[2..];
         }
 
-        self.payload_header = payload_header;
-        self.fu_header = fu_header;
-        self.payload = payload.to_vec();
-
-        Ok(())
+        Ok(H265FragmentationUnitPacket {
+            payload_header,
+            fu_header,
+            donl,
+            payload,
+        })
     }
 
     /// payload_header returns the NALU header of the packet.
@@ -1161,8 +1156,8 @@ impl H265FragmentationUnitPacket {
     }
 
     /// payload returns the Fragmentation Unit packet payload.
-    pub fn payload(&self) -> &[u8] {
-        &self.payload
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
     }
 }
 
@@ -1380,29 +1375,11 @@ impl H265TSCI {
     }
 }
 
-///
-/// H265 Payload Enum
-///
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum H265Payload {
-    H265SingleNALUnitPacket(H265SingleNALUnitPacket),
-    H265FragmentationUnitPacket(H265FragmentationUnitPacket),
-    H265AggregationPacket(H265AggregationPacket),
-    H265PACIPacket(H265PACIPacket),
-}
-
-impl Default for H265Payload {
-    fn default() -> Self {
-        H265Payload::H265SingleNALUnitPacket(H265SingleNALUnitPacket::default())
-    }
-}
-
 /// Depacketizes H265 RTP packets.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct H265Depacketizer {
-    payload: H265Payload,
     might_need_donl: bool,
-    fu_buffer: Option<Vec<u8>>,
+    fu: Fragments,
 }
 
 impl H265Depacketizer {
@@ -1410,16 +1387,6 @@ impl H265Depacketizer {
     /// DONL may need to be parsed if `sprop-max-don-diff` is greater than 0 on the RTP stream.
     pub fn with_donl(&mut self, value: bool) {
         self.might_need_donl = value;
-    }
-
-    /// payload returns the populated payload.
-    /// Must be casted to one of:
-    /// - H265SingleNALUnitPacket
-    /// - H265FragmentationUnitPacket
-    /// - H265AggregationPacket
-    /// - H265PACIPacket
-    pub fn payload(&self) -> &H265Payload {
-        &self.payload
     }
 }
 
@@ -1430,8 +1397,7 @@ impl Depacketizer for H265Depacketizer {
         Some(packets_size.saturating_add(4usize.saturating_mul(estimated_packets)))
     }
 
-    /// depacketize parses the passed byte slice and stores the result
-    /// in the H265Packet this method is called upon
+    /// depacketize appends the NAL units of the passed RTP payload to `out` in Annex-B format.
     fn depacketize(
         &mut self,
         packet: &[u8],
@@ -1445,6 +1411,11 @@ impl Depacketizer for H265Depacketizer {
         let header = H265NALUHeader::new(packet[0], packet[1]);
         if header.f() {
             return Err(PacketError::ErrH265CorruptedPacket);
+        }
+        if !header.is_fragmentation_unit() {
+            // RFC 7798 sends the fragments of a NAL unit back to back, so any other packet
+            // interrupts the NAL unit in progress.
+            self.fu.interrupt();
         }
 
         if header.is_paci_packet() {
@@ -1465,63 +1436,43 @@ impl Depacketizer for H265Depacketizer {
                 };
                 *codec_extra = CodecExtra::H265(H265CodecExtra { is_keyframe });
             }
-
-            self.payload = H265Payload::H265PACIPacket(decoded);
         } else if header.is_fragmentation_unit() {
-            let mut decoded = H265FragmentationUnitPacket::default();
-            decoded.with_donl(self.might_need_donl);
-
-            decoded.depacketize(packet)?;
-
+            let decoded = H265FragmentationUnitPacket::parse(packet, self.might_need_donl)?;
             let fu_header = decoded.fu_header();
 
             if fu_header.s() {
-                // Start of fragmented NAL unit.
-                // Reuse existing buffer to avoid allocation on every FU start.
-                match &mut self.fu_buffer {
-                    Some(buf) => buf.clear(),
-                    None => {
-                        // First FU ever - allocate with typical max NAL size.
-                        // 128KB covers most 4K frames.
-                        self.fu_buffer = Some(Vec::with_capacity(128 * 1024));
-                    }
-                }
+                self.fu.start();
             }
+            self.fu.push(decoded.payload());
 
-            if let Some(ref mut buf) = self.fu_buffer {
-                buf.extend_from_slice(&decoded.payload());
+            let finished = if fu_header.e() {
+                self.fu.finish()
+            } else {
+                None
+            };
+            // An end without a start leaves no NAL unit to emit.
+            if let Some(fu_payload) = finished {
+                // Rebuild original NAL unit header from FU header.
+                const TYPE_MASK: u16 = 0b0111111 << 9; // bits 14..9
+                let payload_hdr_u16 = u16::from_be_bytes([packet[0], packet[1]]);
+                let orig_type = fu_header.fu_type();
+                let orig_hdr_u16 = (payload_hdr_u16 & !TYPE_MASK) | ((orig_type as u16) << 9);
+                let orig_hdr = orig_hdr_u16.to_be_bytes();
+                let orig_hdr_obj = H265NALUHeader::new(orig_hdr[0], orig_hdr[1]);
+
+                // Check if this is a keyframe.
+                let is_keyframe = if let CodecExtra::H265(e) = codec_extra {
+                    orig_hdr_obj.is_irap() | e.is_keyframe
+                } else {
+                    orig_hdr_obj.is_irap()
+                };
+                *codec_extra = CodecExtra::H265(H265CodecExtra { is_keyframe });
+
+                // Emit Annex-B start code + original NAL header + payload.
+                out.extend_from_slice(ANNEXB_NALUSTART_CODE);
+                out.extend_from_slice(&orig_hdr);
+                out.extend_from_slice(fu_payload);
             }
-
-            if fu_header.e() {
-                // End of fragmented NAL unit - reconstruct original NAL.
-                // Borrow buffer instead of take() to preserve allocation for reuse.
-                if let Some(ref fu_payload) = self.fu_buffer {
-                    // Rebuild original NAL unit header from FU header.
-                    const TYPE_MASK: u16 = 0b0111111 << 9; // bits 14..9
-                    let payload_hdr_u16 = u16::from_be_bytes([packet[0], packet[1]]);
-                    let orig_type = fu_header.fu_type();
-                    let orig_hdr_u16 = (payload_hdr_u16 & !TYPE_MASK) | ((orig_type as u16) << 9);
-                    let orig_hdr = orig_hdr_u16.to_be_bytes();
-                    let orig_hdr_obj = H265NALUHeader::new(orig_hdr[0], orig_hdr[1]);
-
-                    // Check if this is a keyframe.
-                    let is_keyframe = if let CodecExtra::H265(e) = codec_extra {
-                        orig_hdr_obj.is_irap() | e.is_keyframe
-                    } else {
-                        orig_hdr_obj.is_irap()
-                    };
-                    *codec_extra = CodecExtra::H265(H265CodecExtra { is_keyframe });
-
-                    // Emit Annex-B start code + original NAL header + payload.
-                    out.extend_from_slice(ANNEXB_NALUSTART_CODE);
-                    out.extend_from_slice(&orig_hdr);
-                    out.extend_from_slice(fu_payload);
-                }
-                // Note: We don't clear fu_buffer here - it will be cleared on next FU start.
-                // This preserves the allocation for reuse.
-            }
-
-            self.payload = H265Payload::H265FragmentationUnitPacket(decoded);
         } else if header.is_aggregation_packet() {
             // Optimized AP parsing: write directly to output like H264 does.
             // Parse inline without intermediate Vec allocations.
@@ -1587,14 +1538,6 @@ impl Depacketizer for H265Depacketizer {
             if unit_count < 2 {
                 return Err(PacketError::ErrShortPacket);
             }
-
-            // Still parse into struct for payload() API compatibility.
-            // This allocates but is needed for the public API.
-            let mut decoded = H265AggregationPacket::default();
-            decoded.with_donl(self.might_need_donl);
-            decoded.depacketize(packet)?; // Validate structure
-
-            self.payload = H265Payload::H265AggregationPacket(decoded);
         } else {
             // Single NAL unit packet.
             let mut decoded = H265SingleNALUnitPacket::default();
@@ -1615,8 +1558,6 @@ impl Depacketizer for H265Depacketizer {
             let hdr = decoded.payload_header();
             out.extend_from_slice(&[(hdr.0 >> 8) as u8, (hdr.0 & 0xFF) as u8]);
             out.extend_from_slice(&decoded.payload());
-
-            self.payload = H265Payload::H265SingleNALUnitPacket(decoded);
         }
 
         Ok(())
@@ -2528,7 +2469,7 @@ mod test {
             struct TestType {
                 raw: &'static [u8],
                 with_donl: bool,
-                expected_fu: Option<H265FragmentationUnitPacket>,
+                expected_fu: Option<H265FragmentationUnitPacket<'static>>,
                 expected_err: Option<PacketError>,
             }
             let tests = vec![
@@ -2570,8 +2511,7 @@ mod test {
                         payload_header: H265NALUHeader::new(0x62, 0x01),
                         fu_header: H265FragmentationUnitHeader(0x93),
                         donl: None,
-                        payload: vec![0xaf],
-                        might_need_donl: false,
+                        payload: &[0xaf],
                     }),
                     ..Default::default()
                 },
@@ -2588,40 +2528,28 @@ mod test {
                         payload_header: H265NALUHeader::new(0x62, 0x01),
                         fu_header: H265FragmentationUnitHeader(0x93),
                         donl: Some((0xcc << 8) | 0xdd),
-                        payload: vec![0xaf, 0x0d, 0x5a],
-                        might_need_donl: false,
+                        payload: &[0xaf, 0x0d, 0x5a],
                     }),
                     ..Default::default()
                 },
             ];
 
             for cur in tests {
-                let mut parsed = H265FragmentationUnitPacket::default();
-                if cur.with_donl {
-                    parsed.with_donl(cur.with_donl);
-                }
+                let result = H265FragmentationUnitPacket::parse(cur.raw, cur.with_donl);
 
-                let result = parsed.depacketize(&cur.raw);
-
-                if cur.expected_err.is_some() && result.is_ok() {
-                    assert!(false, "should error");
-                } else if cur.expected_err.is_none() && result.is_err() {
-                    assert!(false, "should not error");
-                }
-
-                if let Some(expected_fu) = &cur.expected_fu {
-                    assert_eq!(
-                        parsed.payload_header(),
-                        expected_fu.payload_header(),
-                        "invalid payload header"
-                    );
-                    assert_eq!(
-                        parsed.fu_header(),
-                        expected_fu.fu_header(),
-                        "invalid FU header"
-                    );
-                    assert_eq!(parsed.donl(), expected_fu.donl(), "invalid DONL");
-                    assert_eq!(parsed.payload(), expected_fu.payload(), "invalid Payload");
+                match (result, cur.expected_err) {
+                    (Ok(parsed), None) => {
+                        if let Some(expected_fu) = cur.expected_fu {
+                            assert_eq!(parsed, expected_fu);
+                        }
+                    }
+                    (Err(err), Some(expected_err)) => assert_eq!(err, expected_err),
+                    (result, expected_err) => {
+                        panic!(
+                            "{:02x?}: got {result:?}, expected {expected_err:?}",
+                            cur.raw
+                        )
+                    }
                 }
             }
 
@@ -2976,7 +2904,7 @@ mod test {
             struct TestType {
                 raw: &'static [u8],
                 with_donl: bool,
-                expected_packet_type: Option<H265Payload>,
+                expected_out: Option<&'static [u8]>,
                 expected_err: Option<PacketError>,
             }
             let tests = vec![
@@ -3010,9 +2938,7 @@ mod test {
                 // Valid H265SingleNALUnitPacket
                 TestType {
                     raw: &[0x01, 0x01, 0xab, 0xcd, 0xef],
-                    expected_packet_type: Some(H265Payload::H265SingleNALUnitPacket(
-                        H265SingleNALUnitPacket::default(),
-                    )),
+                    expected_out: Some(&[0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0xab, 0xcd, 0xef]),
                     ..Default::default()
                 },
                 // Invalid H265SingleNALUnitPacket
@@ -3027,17 +2953,13 @@ mod test {
                     raw: &[
                         0x64, 0x01, 0x64, 0b00111000, 0xaa, 0xbb, 0x80, 0xab, 0xcd, 0xef,
                     ],
-                    expected_packet_type: Some(H265Payload::H265PACIPacket(
-                        H265PACIPacket::default(),
-                    )),
+                    expected_out: Some(&[0x00, 0x00, 0x00, 0x01, 0xab, 0xcd, 0xef]),
                     ..Default::default()
                 },
                 // Valid H265FragmentationUnitPacket
                 TestType {
                     raw: &[0x62, 0x01, 0x93, 0xcc, 0xdd, 0xaf, 0x0d, 0x5a],
-                    expected_packet_type: Some(H265Payload::H265FragmentationUnitPacket(
-                        H265FragmentationUnitPacket::default(),
-                    )),
+                    expected_out: Some(&[]),
                     with_donl: true,
                     ..Default::default()
                 },
@@ -3046,10 +2968,16 @@ mod test {
                     raw: &[
                         0x60, 0x01, 0xcc, 0xdd, 0x00, 0x02, 0xff, 0xee, 0x77, 0x00, 0x01, 0xaa,
                     ],
-                    expected_packet_type: Some(H265Payload::H265AggregationPacket(
-                        H265AggregationPacket::default(),
-                    )),
+                    expected_out: Some(&[
+                        0x00, 0x00, 0x00, 0x01, 0xff, 0xee, 0x00, 0x00, 0x00, 0x01, 0xaa,
+                    ]),
                     with_donl: true,
+                    ..Default::default()
+                },
+                // Aggregation packet whose second unit is truncated, so only one unit is complete
+                TestType {
+                    raw: &[0x60, 0x01, 0x00, 0x01, 0xaa, 0x00, 0x05, 0xbb],
+                    expected_err: Some(PacketError::ErrShortPacket),
                     ..Default::default()
                 },
                 // Invalid H265AggregationPacket
@@ -3062,17 +2990,13 @@ mod test {
                 // IDR Single NAL
                 TestType {
                     raw: &[0x26, 0x01, 0xde, 0xad],
-                    expected_packet_type: Some(H265Payload::H265SingleNALUnitPacket(
-                        H265SingleNALUnitPacket::default(),
-                    )),
+                    expected_out: Some(&[0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xde, 0xad]),
                     ..Default::default()
                 },
                 // FU start of IDR_W_RADL
                 TestType {
                     raw: &[0x62, 0x01, 0x93, 0xaa, 0xbb],
-                    expected_packet_type: Some(H265Payload::H265FragmentationUnitPacket(
-                        H265FragmentationUnitPacket::default(),
-                    )),
+                    expected_out: Some(&[]),
                     ..Default::default()
                 },
                 // AP containing IDR (with DONL)
@@ -3087,17 +3011,21 @@ mod test {
                         0x01, // TRAIL
                     ],
                     with_donl: true,
-                    expected_packet_type: Some(H265Payload::H265AggregationPacket(
-                        H265AggregationPacket::default(),
-                    )),
+                    expected_out: Some(&[
+                        0x00, 0x00, 0x00, 0x01, 0x26, 0x00, 0x00, 0x00, 0x01, 0x01,
+                    ]),
+                    ..Default::default()
+                },
+                // FU end without a start: no NAL unit is in progress, so nothing is emitted
+                TestType {
+                    raw: &[0x62, 0x01, 0x53, 0xaa, 0xbb],
+                    expected_out: Some(&[]),
                     ..Default::default()
                 },
                 // FU with S=1 and E=1 (illegal but must still be routed as FU)
                 TestType {
                     raw: &[0x62, 0x01, 0xD3, 0xaa, 0xbb],
-                    expected_packet_type: Some(H265Payload::H265FragmentationUnitPacket(
-                        H265FragmentationUnitPacket::default(),
-                    )),
+                    expected_out: Some(&[0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaa, 0xbb]),
                     ..Default::default()
                 },
                 TestType {
@@ -3109,9 +3037,7 @@ mod test {
                         0x93, // S=1, FuType=19 (IDR)
                         0xaa, 0xbb,
                     ],
-                    expected_packet_type: Some(H265Payload::H265PACIPacket(
-                        H265PACIPacket::default(),
-                    )),
+                    expected_out: Some(&[0x00, 0x00, 0x00, 0x01, 0xaa, 0xbb]),
                     ..Default::default()
                 },
             ];
@@ -3136,27 +3062,9 @@ mod test {
                     continue;
                 }
 
-                if let Some(expected_packet_type) = &cur.expected_packet_type {
-                    //TODO: assert_eq!(pck.packet(), expected_packet_type, "invalid packet type");
-                    let pck_packet = pck.payload();
-                    match (pck_packet, expected_packet_type) {
-                        (
-                            &H265Payload::H265SingleNALUnitPacket(_),
-                            &H265Payload::H265SingleNALUnitPacket(_),
-                        ) => assert!(true),
-                        (
-                            &H265Payload::H265FragmentationUnitPacket(_),
-                            &H265Payload::H265FragmentationUnitPacket(_),
-                        ) => assert!(true),
-                        (
-                            &H265Payload::H265AggregationPacket(_),
-                            &H265Payload::H265AggregationPacket(_),
-                        ) => assert!(true),
-                        (&H265Payload::H265PACIPacket(_), &H265Payload::H265PACIPacket(_)) => {
-                            assert!(true)
-                        }
-                        _ => assert!(false),
-                    };
+                if let Some(expected_out) = cur.expected_out {
+                    // The Annex-B output shows which packet type the payload was routed as.
+                    assert_eq!(out, expected_out, "{:02x?}", cur.raw);
                 }
             }
 
@@ -4242,12 +4150,10 @@ mod test {
             assert_eq!(&out[6..10], &[0xDE, 0xAD, 0xBE, 0xEF]);
 
             // Verify DONL was parsed
-            let payload = depacketizer.payload();
-            if let H265Payload::H265SingleNALUnitPacket(pkt) = payload {
-                assert_eq!(pkt.donl(), Some(0), "DONL should be parsed as 0");
-            } else {
-                panic!("Expected H265SingleNALUnitPacket");
-            }
+            let mut pkt = H265SingleNALUnitPacket::default();
+            pkt.with_donl(true);
+            pkt.depacketize(packet)?;
+            assert_eq!(pkt.donl(), Some(0), "DONL should be parsed as 0");
 
             Ok(())
         }
@@ -4325,14 +4231,11 @@ mod test {
             assert_eq!(&out[0..4], ANNEXB_NALUSTART_CODE);
             assert_eq!(&out[4..], &nalu[..]);
 
-            // Verify DONL was parsed from first FU
-            let payload = depacketizer.payload();
-            if let H265Payload::H265FragmentationUnitPacket(pkt) = payload {
-                // Last FU packet won't have DONL, that's expected
-                // The DONL from the first packet was used internally
-            } else {
-                panic!("Expected H265FragmentationUnitPacket");
-            }
+            // Only the first FU carries a DONL.
+            let first = H265FragmentationUnitPacket::parse(&packets[0], true)?;
+            assert_eq!(first.donl(), Some(0));
+            let last = H265FragmentationUnitPacket::parse(&packets[packets.len() - 1], true)?;
+            assert_eq!(last.donl(), None);
 
             Ok(())
         }

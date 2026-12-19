@@ -82,6 +82,9 @@ use tele::{TelephoneEventDepacketizer, TelephoneEventPacketizer};
 mod buffer_rx;
 pub(crate) use buffer_rx::{DepacketizingBuffer, RtpMeta};
 
+mod fragments;
+use fragments::Fragments;
+
 mod contiguity;
 mod contiguity_vp8;
 mod contiguity_vp9;

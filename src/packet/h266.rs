@@ -16,7 +16,7 @@
 //! §7.2) is supported for send and receive via `with_donl`, wired from SDP
 //! negotiation.
 
-use super::{CodecExtra, Depacketizer, PacketError, Packetizer};
+use super::{CodecExtra, Depacketizer, Fragments, PacketError, Packetizer};
 use tracing::warn;
 
 pub static ANNEXB_NALUSTART_CODE: &[u8] = &[0x00, 0x00, 0x00, 0x01];
@@ -559,8 +559,8 @@ impl Packetizer for H266Packetizer {
 /// Emits Annex-B (start-code prefixed) NAL units.
 #[derive(Debug, Default)]
 pub struct H266Depacketizer {
-    /// Reassembly buffer for fragmentation units.
-    fu_buffer: Option<Vec<u8>>,
+    /// Reassembly of fragmentation units.
+    fu: Fragments,
     /// Whether DONL fields are present (sprop-max-don-diff > 0).
     might_need_donl: bool,
 }
@@ -591,6 +591,11 @@ impl Depacketizer for H266Depacketizer {
         let header = H266NALUHeader::new(packet[0], packet[1]);
         if header.f() {
             return Err(PacketError::ErrH266CorruptedPacket);
+        }
+        if !header.is_fragmentation_unit() {
+            // RFC 9328 sends the fragments of a NAL unit back to back, so any other packet
+            // interrupts the NAL unit in progress.
+            self.fu.interrupt();
         }
         if header.z() {
             // nuh_reserved_zero_bit: required to be 0 (RFC 9328 §1.1.4,
@@ -626,34 +631,32 @@ impl Depacketizer for H266Depacketizer {
             let fu_payload = &packet[payload_start..];
 
             if fu_header.s() {
-                match &mut self.fu_buffer {
-                    Some(buf) => buf.clear(),
-                    None => self.fu_buffer = Some(Vec::with_capacity(128 * 1024)),
-                }
+                self.fu.start();
             }
+            self.fu.push(fu_payload);
 
-            if let Some(ref mut buf) = self.fu_buffer {
-                buf.extend_from_slice(fu_payload);
-            }
+            let finished = if fu_header.e() {
+                self.fu.finish()
+            } else {
+                None
+            };
+            // An end without a start leaves no NAL unit to emit.
+            if let Some(buf) = finished {
+                // Rebuild the original NAL header: byte0 unchanged,
+                // byte1 = orig type in bits 7..3 + original TID.
+                let orig_type = fu_header.fu_type();
+                let orig_b0 = packet[0];
+                let orig_b1 = (orig_type << 3) | (packet[1] & 0b111);
+                let irap = matches!(
+                    orig_type,
+                    H266NALU_IDR_W_RADL | H266NALU_IDR_N_LP | H266NALU_CRA
+                );
+                mark_keyframe(codec_extra, irap);
 
-            if fu_header.e() {
-                if let Some(ref buf) = self.fu_buffer {
-                    // Rebuild the original NAL header: byte0 unchanged,
-                    // byte1 = orig type in bits 7..3 + original TID.
-                    let orig_type = fu_header.fu_type();
-                    let orig_b0 = packet[0];
-                    let orig_b1 = (orig_type << 3) | (packet[1] & 0b111);
-                    let irap = matches!(
-                        orig_type,
-                        H266NALU_IDR_W_RADL | H266NALU_IDR_N_LP | H266NALU_CRA
-                    );
-                    mark_keyframe(codec_extra, irap);
-
-                    out.extend_from_slice(ANNEXB_NALUSTART_CODE);
-                    out.push(orig_b0);
-                    out.push(orig_b1);
-                    out.extend_from_slice(buf);
-                }
+                out.extend_from_slice(ANNEXB_NALUSTART_CODE);
+                out.push(orig_b0);
+                out.push(orig_b1);
+                out.extend_from_slice(buf);
             }
             Ok(())
         } else if header.is_aggregation_packet() {

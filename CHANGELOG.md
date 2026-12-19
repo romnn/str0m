@@ -2,6 +2,9 @@
 
   * Add `RtcConfig::set_srtp_profiles` to choose and order the SRTP profiles to negotiate
   * Pass the SRTP profiles to `DtlsProvider::new_dtls` (breaking)
+  * Depacketize long fragmented frames in linear instead of quadratic time
+  * Append H.265 fragmentation units without copies and reuse the H.264 FU-A buffer
+  * Assemble H.264, H.265 and H.266 fragments only from a start fragment to its end
   * Report OpenSSL DTLS connected only after the peer certificate and SRTP keys
   * Reject OpenSSL DTLS writes after a failed handshake instead of queueing them
 

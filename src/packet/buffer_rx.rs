@@ -191,14 +191,38 @@ pub struct DepacketizingBuffer {
     queue: VecDeque<Entry>,
     // Segment indices are relative to the queue at the last rebuild.
     segments: VecDeque<(usize, usize, Instant)>,
+    // The segment the scan is in after the last queued entry. Keeping it lets a packet appended
+    // to the queue extend the scan instead of rescanning every queued packet.
+    open_segment: Option<SegmentStart>,
     segments_dirty: bool,
     segments_offset: usize,
     #[cfg(test)]
     segment_rebuilds: usize,
+    // Shared access counts too, since the incomplete-frame scan only reads the queue.
+    #[cfg(test)]
+    entries_scanned: std::sync::atomic::AtomicUsize,
     last_processed: Option<LastProcessed>,
     max_time: Option<MediaTime>,
     depack_cache: Option<(Range<usize>, Depacketized)>,
     contiguity: Contiguity,
+}
+
+/// The first packet of the segment being scanned.
+#[derive(Debug, Clone, Copy)]
+struct SegmentStart {
+    index: i64,
+    time: MediaTime,
+    // The sequence number minus the index, so the expected sequence number of any index in the
+    // segment is `offset + index`.
+    offset: i64,
+    first_received: Instant,
+}
+
+/// The packets of the oldest frame that has no complete segment yet.
+struct IncompleteFrame {
+    // Exclusive, so later frames remain queued when this frame expires.
+    end: usize,
+    first_received: Instant,
 }
 
 impl DepacketizingBuffer {
@@ -226,10 +250,13 @@ impl DepacketizingBuffer {
             depack,
             queue: VecDeque::new(),
             segments: VecDeque::new(),
+            open_segment: None,
             segments_dirty: false,
             segments_offset: 0,
             #[cfg(test)]
             segment_rebuilds: 0,
+            #[cfg(test)]
+            entries_scanned: Default::default(),
             last_processed: None,
             max_time: None,
             depack_cache: None,
@@ -280,6 +307,7 @@ impl DepacketizingBuffer {
                         return;
                     }
                     self.queue.pop_front();
+                    self.segments_dirty = true;
                     self.depack_cache = None;
                     i -= 1;
                 }
@@ -300,8 +328,13 @@ impl DepacketizingBuffer {
                     head,
                     tail,
                 };
+                let appended = i == self.queue.len();
                 self.queue.insert(i, entry);
-                self.segments_dirty = true;
+                if appended && !self.segments_dirty {
+                    self.scan_entry(i);
+                } else {
+                    self.segments_dirty = true;
+                }
 
                 // The depack cache is keyed by queue index. Inserting at or before the cached
                 // segment shifts it, so the cache would answer for the wrong packets.
@@ -366,7 +399,16 @@ impl DepacketizingBuffer {
         self.update_segments();
 
         if self.wait_for_recovery || reordering_timeout.is_some() {
-            if let Some((end, first_received)) = self.first_incomplete_frame() {
+            if let Some(first_media) = self.first_incomplete_media() {
+                // Only the recovery deadline expires a frame in recovery mode. Scanning the frame
+                // before the deadline passes would repeat for every packet the frame receives.
+                if self.wait_for_recovery && !self.recovery_deadline_passed(now) {
+                    return None;
+                }
+                let IncompleteFrame {
+                    end,
+                    first_received,
+                } = self.incomplete_frame(first_media);
                 if self.timeout_allows_progress(now, first_received, reordering_timeout) {
                     let last = self.queue[end - 1].meta.seq_no;
                     self.queue.drain(0..end);
@@ -508,8 +550,9 @@ impl DepacketizingBuffer {
         }
         let timeout = reordering_timeout?;
 
-        if let Some((_, first_received)) = self.first_incomplete_frame() {
-            return first_received.checked_add(timeout);
+        if let Some(first_media) = self.first_incomplete_media() {
+            let frame = self.incomplete_frame(first_media);
+            return frame.first_received.checked_add(timeout);
         }
 
         let (start, stop, first_received) = self.first_segment()?;
@@ -582,9 +625,7 @@ impl DepacketizingBuffer {
         reordering_timeout: Option<Duration>,
     ) -> bool {
         if self.wait_for_recovery {
-            return self
-                .recovery_deadline
-                .is_some_and(|deadline| now >= deadline);
+            return self.recovery_deadline_passed(now);
         }
         let Some(timeout) = reordering_timeout else {
             return false;
@@ -592,6 +633,11 @@ impl DepacketizingBuffer {
 
         now.checked_duration_since(first_received)
             .is_some_and(|age| age >= timeout)
+    }
+
+    fn recovery_deadline_passed(&self, now: Instant) -> bool {
+        self.recovery_deadline
+            .is_some_and(|deadline| now >= deadline)
     }
 
     fn depacketize(
@@ -647,31 +693,40 @@ impl DepacketizingBuffer {
         })
     }
 
-    /// The oldest received frame that has no complete segment yet. Its end is
-    /// exclusive, so later frames remain queued when it expires.
-    fn first_incomplete_frame(&self) -> Option<(usize, Instant)> {
+    /// The index of the oldest media packet if no complete segment precedes it, so that it
+    /// belongs to an incomplete frame.
+    fn first_incomplete_media(&self) -> Option<usize> {
         let first_media = self
             .queue
             .iter()
             .position(|entry| !entry.data.is_empty() || entry.head || entry.tail)?;
-        let next_complete = self
-            .first_segment()
-            .map(|(start, _, _)| start)
-            .unwrap_or(self.queue.len());
-        if first_media >= next_complete {
-            return None;
-        }
+        (first_media < self.next_complete()).then_some(first_media)
+    }
 
-        let time = self.queue[first_media].meta.time;
-        let end = (first_media + 1..next_complete)
-            .find(|&index| self.queue[index].meta.time != time)
-            .unwrap_or(next_complete);
-        let first_received = self
-            .queue
-            .range(first_media..end)
-            .map(|entry| entry.meta.received)
-            .min()?;
-        Some((end, first_received))
+    /// The start of the first complete segment, or the queue length without one.
+    fn next_complete(&self) -> usize {
+        self.first_segment()
+            .map(|(start, _, _)| start)
+            .unwrap_or(self.queue.len())
+    }
+
+    fn incomplete_frame(&self, first_media: usize) -> IncompleteFrame {
+        let next_complete = self.next_complete();
+        let first = &self.queue[first_media];
+        let time = first.meta.time;
+        let mut first_received = first.meta.received;
+        let mut end = first_media + 1;
+        while end < next_complete && self.queue[end].meta.time == time {
+            first_received = first_received.min(self.queue[end].meta.received);
+            end += 1;
+        }
+        #[cfg(test)]
+        self.entries_scanned
+            .fetch_add(end - first_media, std::sync::atomic::Ordering::Relaxed);
+        IncompleteFrame {
+            end,
+            first_received,
+        }
     }
 
     fn consume_segment(&mut self, stop: usize) {
@@ -697,63 +752,63 @@ impl DepacketizingBuffer {
             self.segment_rebuilds += 1;
         }
         self.segments.clear();
+        self.open_segment = None;
 
-        #[derive(Clone, Copy)]
-        struct Start {
-            index: i64,
-            time: MediaTime,
-            offset: i64,
-            first_received: Instant,
+        for index in 0..self.queue.len() {
+            self.scan_entry(index);
+        }
+    }
+
+    /// Continues the segment scan with the queue entry at `index`, which must follow every
+    /// entry scanned since the last rebuild.
+    fn scan_entry(&mut self, index: usize) {
+        #[cfg(test)]
+        self.entries_scanned
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry = &self.queue[index];
+        let index = (index + self.segments_offset) as i64;
+        let iseq = *entry.meta.seq_no as i64;
+        let start = &mut self.open_segment;
+        let expected_seq = start.map(|s| s.offset.saturating_add(index));
+
+        let is_expected_seq = expected_seq == Some(iseq);
+        let is_same_timestamp = start.map(|s| s.time) == Some(entry.meta.time);
+        let is_defacto_tail = is_expected_seq && !is_same_timestamp;
+
+        if let Some(s) = start.filter(|_| is_defacto_tail) {
+            // We found a segment that ended because the timestamp changed without
+            // a gap in the sequence number. The marker bit in the RTP packet is
+            // just indicative, this is the robust fallback.
+            let segment = (s.index as usize, index as usize - 1, s.first_received);
+            self.segments.push_back(segment);
+            *start = None;
         }
 
-        let mut start: Option<Start> = None;
+        if start.is_some() && (!is_expected_seq || !is_same_timestamp) {
+            // Not contiguous. Start looking again.
+            *start = None;
+        }
 
-        for (index, entry) in self.queue.iter().enumerate() {
-            let index = index as i64;
-            let iseq = *entry.meta.seq_no as i64;
-            let expected_seq = start.map(|s| s.offset.saturating_add(index));
+        // Each segment can have multiple is_partition_head() == true, record the first.
+        if start.is_none() && entry.head {
+            *start = Some(SegmentStart {
+                index,
+                time: entry.meta.time,
+                offset: iseq.saturating_sub(index),
+                first_received: entry.meta.received,
+            });
+        }
 
-            let is_expected_seq = expected_seq == Some(iseq);
-            let is_same_timestamp = start.map(|s| s.time) == Some(entry.meta.time);
-            let is_defacto_tail = is_expected_seq && !is_same_timestamp;
+        if let Some(s) = start.as_mut() {
+            s.first_received = s.first_received.min(entry.meta.received);
+        }
 
-            if start.is_some() && is_defacto_tail {
-                // We found a segment that ended because the timestamp changed without
-                // a gap in the sequence number. The marker bit in the RTP packet is
-                // just indicative, this is the robust fallback.
-                let s = start.unwrap();
-                let segment = (s.index as usize, index as usize - 1, s.first_received);
-                self.segments.push_back(segment);
-                start = None;
-            }
-
-            if start.is_some() && (!is_expected_seq || !is_same_timestamp) {
-                // Not contiguous. Start looking again.
-                start = None;
-            }
-
-            // Each segment can have multiple is_partition_head() == true, record the first.
-            if start.is_none() && entry.head {
-                start = Some(Start {
-                    index,
-                    time: entry.meta.time,
-                    offset: iseq.saturating_sub(index),
-                    first_received: entry.meta.received,
-                });
-            }
-
-            if let Some(s) = start.as_mut() {
-                s.first_received = s.first_received.min(entry.meta.received);
-            }
-
-            if start.is_some() && entry.tail {
-                // We found a contiguous sequence of packets ending with something from
-                // the packet (like the RTP marker bit) indicating it's the tail.
-                let s = start.unwrap();
-                let segment = (s.index as usize, index as usize, s.first_received);
-                self.segments.push_back(segment);
-                start = None;
-            }
+        if let Some(s) = start.filter(|_| entry.tail) {
+            // We found a contiguous sequence of packets ending with something from
+            // the packet (like the RTP marker bit) indicating it's the tail.
+            let segment = (s.index as usize, index as usize, s.first_received);
+            self.segments.push_back(segment);
+            *start = None;
         }
     }
 
@@ -1467,6 +1522,157 @@ mod test {
         }
     }
 
+    /// Pushes a packet and polls the buffer the way `Session` does for video.
+    fn push_and_poll_video(
+        buf: &mut DepacketizingBuffer,
+        meta: RtpMeta,
+        payload: &[u8],
+        now: Instant,
+    ) -> Option<Result<Depacketized, PacketError>> {
+        buf.push(meta, payload);
+        let deadline = buf
+            .recovery_candidate()
+            .and_then(|(_, received)| received.checked_add(Duration::from_millis(300)));
+        buf.set_recovery_deadline(deadline);
+        let frame = buf.pop(now, None);
+        buf.poll_timeout(None);
+        frame
+    }
+
+    /// The [`TestDepack`] payload of packet `index` in a fragmented frame of `len` packets.
+    fn fragment(index: u64, len: u64) -> [u8; 1] {
+        match index {
+            0 => [1],
+            _ if index == len - 1 => [9],
+            _ => [0],
+        }
+    }
+
+    /// A long fragmented frame arriving in order costs scan work linear in its packet count.
+    #[test]
+    fn in_order_fragmented_frame_scans_linearly() {
+        const PACKETS: u64 = 1000;
+        let base = Instant::now();
+        let mut buf = DepacketizingBuffer::new(CodecDepacketizer::Boxed(Box::new(TestDepack)), 30);
+
+        let mut frames = Vec::new();
+        for index in 0..PACKETS {
+            let meta = test_meta(base, 10 + index, 1, index);
+            let payload = fragment(index, PACKETS);
+            frames.extend(push_and_poll_video(&mut buf, meta, &payload, base));
+        }
+
+        let [Ok(frame)] = frames.as_slice() else {
+            panic!("expected one complete frame, got {frames:?}");
+        };
+        assert_eq!(frame.meta.len(), PACKETS as usize);
+        assert!(frame.contiguous);
+        // Each packet is scanned about once, where rescanning the queue per packet would visit
+        // about 1.5 million entries.
+        assert!(*buf.entries_scanned.get_mut() <= 2 * PACKETS as usize);
+    }
+
+    /// A packet inserted into the middle of a growing frame still yields the frame in order.
+    #[test]
+    fn out_of_order_packet_in_fragmented_frame() {
+        let base = Instant::now();
+        let mut buf = DepacketizingBuffer::new(CodecDepacketizer::Boxed(Box::new(TestDepack)), 30);
+        let mut order: Vec<u64> = (0..100).collect();
+        // Packet 50 arrives after the rest of the frame's middle, just before its tail.
+        let late = order.remove(50);
+        order.insert(98, late);
+
+        let mut frames = Vec::new();
+        for index in order {
+            let meta = test_meta(base, 10 + index, 1, index);
+            let payload = fragment(index, 100);
+            frames.extend(push_and_poll_video(&mut buf, meta, &payload, base));
+        }
+
+        let [Ok(frame)] = frames.as_slice() else {
+            panic!("expected one complete frame, got {frames:?}");
+        };
+        let seq_nos: Vec<_> = frame.meta.iter().map(|meta| *meta.seq_no).collect();
+        assert_eq!(seq_nos, (10..110).collect::<Vec<_>>());
+    }
+
+    /// A frame missing a packet expires at its recovery deadline, and the frame after it is
+    /// emitted as a discontinuity.
+    #[test]
+    fn lost_packet_in_fragmented_frame_expires_at_recovery_deadline() {
+        let base = Instant::now();
+        let mut buf = DepacketizingBuffer::new(CodecDepacketizer::Boxed(Box::new(TestDepack)), 30);
+
+        // The first frame loses packet 50 and so never completes.
+        let mut frames = Vec::new();
+        for index in (0..100).filter(|&index| index != 50) {
+            let meta = test_meta(base, 10 + index, 1, index);
+            let payload = fragment(index, 100);
+            frames.extend(push_and_poll_video(&mut buf, meta, &payload, base));
+        }
+        // The second frame completes, but waits behind the first until the deadline.
+        for index in 0..100 {
+            let meta = test_meta(base, 110 + index, 2, 100 + index);
+            let payload = fragment(index, 100);
+            frames.extend(push_and_poll_video(&mut buf, meta, &payload, base));
+        }
+        assert!(frames.is_empty(), "{frames:?}");
+
+        // The second frame's first packet arrived at 100 ms, so its deadline is 400 ms.
+        let deadline = base + Duration::from_millis(400);
+        assert_eq!(buf.poll_timeout(None), Some(deadline));
+        assert!(buf.pop(deadline - Duration::from_millis(1), None).is_none());
+        let frame = buf.pop(deadline, None).unwrap().unwrap();
+        assert_eq!(*frame.seq_range().start(), 110.into());
+        assert_eq!(frame.meta.len(), 100);
+        assert!(!frame.contiguous);
+        assert!(buf.queue.is_empty());
+    }
+
+    /// H.264 FU-A assembly runs from a start fragment to its end, within one sample.
+    #[test]
+    fn h264_fragments_do_not_cross_nal_units_or_samples() {
+        let base = Instant::now();
+        let mut buf = DepacketizingBuffer::new(crate::format::Codec::H264.into(), 3);
+        let mut push = |seq: u64, time: u64, marker: bool, payload: &[u8]| {
+            let mut meta = test_meta(base, seq, time, 0);
+            meta.header.marker = marker;
+            buf.push(meta, payload);
+            let mut samples = Vec::new();
+            while let Some(sample) = buf.pop(base, None) {
+                samples.push(sample.unwrap().data);
+            }
+            samples
+        };
+        // FU-A indicator with NRI 3, and FU headers for an IDR slice
+        const FU_A: u8 = 0x7c;
+        const START: u8 = 0x85;
+        const MIDDLE: u8 = 0x05;
+        const END: u8 = 0x45;
+
+        // A sample ending in an unfinished fragmented NAL unit emits nothing.
+        assert_eq!(push(1, 1, true, &[FU_A, START, 0xaa]), [Vec::<u8>::new()]);
+
+        // The next sample starts with another packet, so its orphan end fragment is dropped
+        // instead of finishing the earlier sample's NAL unit.
+        assert!(push(2, 2, false, &[0x65, 0xbb]).is_empty());
+        let samples = push(3, 2, true, &[FU_A, END, 0xcc]);
+        assert_eq!(samples, [vec![0, 0, 0, 1, 0x65, 0xbb]]);
+
+        // A start fragment drops the unfinished NAL unit before it in the same sample.
+        assert!(push(4, 3, false, &[FU_A, START, 0x11]).is_empty());
+        assert!(push(5, 3, false, &[FU_A, START, 0x22]).is_empty());
+        assert!(push(6, 3, false, &[FU_A, MIDDLE, 0x33]).is_empty());
+        let samples = push(7, 3, true, &[FU_A, END, 0x44]);
+        assert_eq!(samples, [vec![0, 0, 0, 1, 0x65, 0x22, 0x33, 0x44]]);
+
+        // Another packet within the sample interrupts the NAL unit in progress.
+        assert!(push(8, 4, false, &[FU_A, START, 0x55]).is_empty());
+        assert!(push(9, 4, false, &[0x65, 0x66]).is_empty());
+        let samples = push(10, 4, true, &[FU_A, END, 0x77]);
+        assert_eq!(samples, [vec![0, 0, 0, 1, 0x65, 0x66]]);
+    }
+
     /// Repeated output/deadline polls share a scan; consuming frames retains the suffix.
     #[test]
     fn segment_cache_reuses_scans_until_packet_insertion() {
@@ -1513,7 +1719,8 @@ mod test {
             assert_eq!(**dep.seq_range().start(), seq);
             assert!(dep.contiguous);
         }
-        assert_eq!(buf.segment_rebuilds, scans + 2);
+        // The appended packet extends the scan, and only the insertion before it rescans.
+        assert_eq!(buf.segment_rebuilds, scans + 1);
     }
 
     #[test]

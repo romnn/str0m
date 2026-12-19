@@ -1,6 +1,6 @@
 #![allow(clippy::all)]
 
-use super::{CodecExtra, Depacketizer, PacketError, Packetizer};
+use super::{CodecExtra, Depacketizer, Fragments, PacketError, Packetizer};
 
 /// H264 information describing the depacketized / packetized data
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -282,7 +282,7 @@ impl Packetizer for H264Packetizer {
 pub struct H264Depacketizer {
     /// Whether to output in AVC format (length-prefixed NALUs) instead of Annex B format
     pub is_avc: bool,
-    fua_buffer: Option<Vec<u8>>,
+    fua: Fragments,
 }
 
 impl Depacketizer for H264Depacketizer {
@@ -308,6 +308,11 @@ impl Depacketizer for H264Depacketizer {
         // https://tools.ietf.org/html/rfc6184#section-5.4
         let b0 = packet[0];
         let nalu_type = b0 & NALU_TYPE_BITMASK;
+        if nalu_type != FUA_NALU_TYPE {
+            // RFC 6184 sends the fragments of a NAL unit back to back, so any other packet
+            // interrupts the NAL unit in progress.
+            self.fua.interrupt();
+        }
 
         match nalu_type {
             t @ 1..=23 => {
@@ -367,40 +372,40 @@ impl Depacketizer for H264Depacketizer {
                     return Err(PacketError::ErrShortPacket);
                 }
 
-                if self.fua_buffer.is_none() {
-                    self.fua_buffer = Some(Vec::new());
-                }
-
-                if let Some(fua_buffer) = &mut self.fua_buffer {
-                    fua_buffer.extend_from_slice(&packet[FUA_HEADER_SIZE as usize..]);
-                }
-
                 let b1 = packet[1];
-                if b1 & FU_END_BITMASK != 0 {
-                    let nalu_ref_idc = b0 & NALU_REF_IDC_BITMASK;
-                    let fragmented_nalu_type = b1 & NALU_TYPE_BITMASK;
-
-                    let is_keyframe = if let CodecExtra::H264(e) = extra {
-                        (fragmented_nalu_type == IDR_NALU_TYPE) | e.is_keyframe
-                    } else {
-                        fragmented_nalu_type == IDR_NALU_TYPE
-                    };
-                    *extra = CodecExtra::H264(H264CodecExtra { is_keyframe });
-
-                    if let Some(fua_buffer) = self.fua_buffer.take() {
-                        if self.is_avc {
-                            out.extend_from_slice(&((fua_buffer.len() + 1) as u32).to_be_bytes());
-                        } else {
-                            out.extend_from_slice(ANNEXB_NALUSTART_CODE);
-                        }
-                        out.push(nalu_ref_idc | fragmented_nalu_type);
-                        out.extend_from_slice(&fua_buffer);
-                    }
-
-                    Ok(())
-                } else {
-                    Ok(())
+                if b1 & FU_START_BITMASK != 0 {
+                    self.fua.start();
                 }
+                self.fua.push(&packet[FUA_HEADER_SIZE as usize..]);
+
+                if b1 & FU_END_BITMASK == 0 {
+                    return Ok(());
+                }
+                let Some(fragments) = self.fua.finish() else {
+                    // An end without a start leaves no NAL unit to emit.
+                    return Ok(());
+                };
+
+                let nalu_ref_idc = b0 & NALU_REF_IDC_BITMASK;
+                let fragmented_nalu_type = b1 & NALU_TYPE_BITMASK;
+
+                let is_keyframe = if let CodecExtra::H264(e) = extra {
+                    (fragmented_nalu_type == IDR_NALU_TYPE) | e.is_keyframe
+                } else {
+                    fragmented_nalu_type == IDR_NALU_TYPE
+                };
+                *extra = CodecExtra::H264(H264CodecExtra { is_keyframe });
+
+                if self.is_avc {
+                    let nalu_len = fragments.len() + 1;
+                    out.extend_from_slice(&(nalu_len as u32).to_be_bytes());
+                } else {
+                    out.extend_from_slice(ANNEXB_NALUSTART_CODE);
+                }
+                out.push(nalu_ref_idc | fragmented_nalu_type);
+                out.extend_from_slice(fragments);
+
+                Ok(())
             }
             _ => Err(PacketError::NaluTypeIsNotHandled(nalu_type)),
         }
