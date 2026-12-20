@@ -3,8 +3,12 @@ use std::time::{Duration, Instant};
 
 use crate::rtp_::{Nack, NackEntry, ReportList, SeqNo};
 
-/// Number of out of order packets we keep track of for reports
-const MAX_MISORDER: u64 = 100;
+/// Number of out of order packets we keep track of for reports.
+///
+/// A missing packet stays requested until this many newer ones arrived, so a 4K keyframe of
+/// several hundred packets can follow a loss without dropping it before its retransmission.
+/// This matches the 1024 packets pion's NACK responder keeps; an older one could not be resent.
+const MAX_MISORDER: u64 = 1024;
 
 /// The max number of NACKs we perform for a single packet
 const MAX_NACKS: u8 = 5;
@@ -286,7 +290,7 @@ mod test {
     use std::time::{Duration, Instant};
 
     use crate::rtp_::NackEntry;
-    use crate::streams::register_nack::MAX_MISORDER;
+    use crate::streams::register_nack::{BUFFER_SIZE, MAX_MISORDER};
 
     use super::NackRegister;
 
@@ -501,16 +505,21 @@ mod test {
         reg.update(12.into());
         let now = Instant::now();
         assert_eq!(nack_entries(&mut reg, now, None).len(), 1);
-        for seq in 13..112 {
+        // The first sequence number that reuses the slot of the missing 11.
+        let reused = 11 + BUFFER_SIZE;
+        for seq in 13..reused {
             reg.update(seq.into());
         }
-        reg.update(113.into());
-        assert_eq!(reg.as_index(11.into()), reg.as_index(112.into()));
-        assert_eq!(reg.packet(112.into()).nack_count, 0);
-        assert_eq!(reg.packet(112.into()).last_nack_at, None);
+        reg.update((reused + 1).into());
+        assert_eq!(reg.as_index(11.into()), reg.as_index(reused.into()));
+        assert_eq!(reg.packet(reused.into()).nack_count, 0);
+        assert_eq!(reg.packet(reused.into()).last_nack_at, None);
         assert_eq!(
             nack_entries(&mut reg, now, None),
-            [NackEntry { pid: 112, blp: 0 }]
+            [NackEntry {
+                pid: reused as u16,
+                blp: 0
+            }]
         );
         assert_not_dirty(&reg);
     }

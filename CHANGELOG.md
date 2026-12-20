@@ -7,6 +7,7 @@
   * Assemble H.264, H.265 and H.266 fragments only from a start fragment to its end
   * Report OpenSSL DTLS connected only after the peer certificate and SRTP keys
   * Reject OpenSSL DTLS writes after a failed handshake instead of queueing them
+  * Keep requesting a missing packet until 1024 newer ones arrived instead of 100
 
 # 0.26.0
 
