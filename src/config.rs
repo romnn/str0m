@@ -587,9 +587,9 @@ impl RtcConfig {
     /// WARNING: video is very different to audio. Setting this value too low will result in
     /// missing video data. The 0 (as described for audio) is not relevant for video.
     ///
-    /// Video recovery waits for a complete successor and missing packets' NACK attempts
-    /// plus three RTTs. When NACK timing is unavailable, it waits three RTTs from the
-    /// complete candidate's earliest receipt instead (100 ms RTT until measured).
+    /// Video recovery waits for a complete successor and its missing packets' repairs at
+    /// most three RTTs from the complete candidate's earliest receipt (100 ms RTT until
+    /// measured), or three RTTs after the last NACK when the attempts run out sooner.
     /// An incomplete frame without a complete successor has no age deadline.
     ///
     /// Default: 30

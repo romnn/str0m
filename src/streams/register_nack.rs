@@ -240,7 +240,11 @@ impl NackRegister {
     }
 
     /// Deadline for abandoning missing packets in a candidate's preceding sequence range.
-    /// None means a relevant packet still has NACK attempts remaining.
+    ///
+    /// The candidate waits for repairs at most three RTTs from its arrival, so a gap the
+    /// sender never repairs holds later frames no longer than one that left the NACK window.
+    /// When every missing packet has used its NACK attempts, the wait ends three RTTs after the
+    /// last request if that comes sooner.
     pub fn recovery_deadline(
         &self,
         range: Range<SeqNo>,
@@ -259,14 +263,17 @@ impl NackRegister {
                 continue;
             }
             if packet.needs_nack() {
-                return None;
+                return fallback;
             }
             let at = packet.last_nack_at?.checked_add(grace)?;
             deadline = Some(deadline.map_or(at, |previous: Instant| previous.max(at)));
         }
-        // Gaps outside the bounded NACK window and missing tail markers have no final
-        // request to time from. Give them a candidate-relative grace period instead.
-        deadline.or(fallback)
+        // Gaps outside the NACK window and missing tail markers have no final request to time
+        // from, so only the candidate's grace applies to them.
+        match (deadline, fallback) {
+            (Some(deadline), Some(fallback)) => Some(deadline.min(fallback)),
+            (deadline, fallback) => deadline.or(fallback),
+        }
     }
 
     fn as_index(&self, seq: SeqNo) -> usize {
@@ -295,7 +302,7 @@ mod test {
     use super::NackRegister;
 
     #[test]
-    fn recovery_waits_for_final_nack_and_three_rtts() {
+    fn recovery_waits_at_most_three_rtts_from_the_candidate() {
         for rtt in [
             None,
             Some(Duration::from_millis(20)),
@@ -303,33 +310,34 @@ mod test {
         ] {
             let base = Instant::now();
             let measured = rtt.unwrap_or(Duration::from_millis(100));
+            let grace = measured * 3;
             let mut reg = NackRegister::new(None);
             reg.update(10.into());
             reg.update(12.into());
+            // While 11 may still be repaired, the candidate waits three RTTs from its arrival.
             let mut now = base;
             for attempt in 0..5 {
-                assert_eq!(reg.recovery_deadline(10.into()..12.into(), base, rtt), None);
+                assert_eq!(
+                    reg.recovery_deadline(10.into()..12.into(), base, rtt),
+                    Some(base + grace)
+                );
                 assert_eq!(nack_entries(&mut reg, now, rtt).len(), 1);
                 if attempt < 4 {
                     now += measured + Duration::from_millis(5);
                 }
             }
-            let deadline = Some(now + measured * 3);
-            // Include a received packet before the active window; it must not add a fallback wait.
+            // Once 11 has used its attempts, a candidate that arrives later stops waiting three
+            // RTTs after the last request rather than after its own arrival.
+            let late = now + Duration::from_secs(10);
             assert_eq!(
-                reg.recovery_deadline(10.into()..12.into(), base, rtt),
-                deadline
+                reg.recovery_deadline(10.into()..12.into(), late, rtt),
+                Some(now + grace)
             );
-            reg.update(14.into());
-            assert_eq!(
-                reg.recovery_deadline(10.into()..12.into(), base, rtt),
-                deadline
-            );
-            assert_eq!(reg.recovery_deadline(10.into()..14.into(), base, rtt), None);
+            // A repaired range waits only the candidate's grace.
             reg.update(11.into());
             assert_eq!(
                 reg.recovery_deadline(10.into()..12.into(), base, rtt),
-                Some(base + measured * 3)
+                Some(base + grace)
             );
         }
     }

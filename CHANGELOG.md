@@ -8,6 +8,7 @@
   * Report OpenSSL DTLS connected only after the peer certificate and SRTP keys
   * Reject OpenSSL DTLS writes after a failed handshake instead of queueing them
   * Keep requesting a missing packet until 1024 newer ones arrived instead of 100
+  * Release a video frame waiting for repairs at most three RTTs after it arrived
 
 # 0.26.0
 
