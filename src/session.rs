@@ -43,12 +43,17 @@ use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
 use crate::{Reason, net};
 use crate::{RtcConfig, RtcError};
 
-/// Minimum interval between NACK polls. Per-packet retries also wait for RTT.
-/// Keep this high enough to avoid additional problems in very bad network conditions.
-const NACK_MIN_INTERVAL: Duration = Duration::from_millis(33);
+/// Minimum interval between NACK polls. A missing packet waits up to this long for its first
+/// request, which delays its frame. Per-packet retries also wait for RTT, so a short interval
+/// does not repeat requests in very bad network conditions.
+const NACK_MIN_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Delay between reports of TWCC. This is deliberately very low.
 const TWCC_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long to wait for TWCC feedback on a sent packet. A congested path delays the feedback by
+/// its whole queue, and feedback that no longer finds its packets hides the congestion.
+const TWCC_SEND_HISTORY: Duration = Duration::from_secs(3);
 
 /// Maximum number of pending RRTR entries before oldest are dropped.
 const MAX_PENDING_RRTRS: usize = 300;
@@ -201,7 +206,7 @@ impl Session {
             last_twcc: already_happened(),
             twcc: 0,
             twcc_rx_register: TwccRecvRegister::new(100),
-            twcc_tx_register: TwccSendRegister::new(1000),
+            twcc_tx_register: TwccSendRegister::new(TWCC_SEND_HISTORY),
             max_rx_seq_lookup: HashMap::new(),
             bwe,
             bwe_last_event: None,

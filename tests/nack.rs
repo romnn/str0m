@@ -517,9 +517,9 @@ pub fn nack_retries_follow_measured_rtt_in_both_receive_modes() -> Result<(), Rt
 }
 
 /// A receiver whose NACK-enabled streams are paused and have no pending retries must not keep
-/// scheduling `NACK_MIN_INTERVAL` (33ms) wakeups. Previously
+/// scheduling `NACK_MIN_INTERVAL` wakeups. Previously
 /// `Session::nack_at` only checked whether *any* stream had NACK enabled, so an idle session woke
-/// ~30 times a second for as long as it lived. Once RTP resumes, the NACK timer must come back.
+/// on every NACK interval for as long as it lived. Once RTP resumes, the NACK timer must come back.
 #[test]
 pub fn nack_timer_stops_while_receive_paused() -> Result<(), RtcError> {
     init_log();
