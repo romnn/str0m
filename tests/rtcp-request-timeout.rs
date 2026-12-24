@@ -28,7 +28,7 @@ fn setup() -> Result<(TestRtc, TestRtc, Mid, Instant), RtcError> {
         progress(&mut l, &mut r)?;
     }
 
-    // Without NACK, no 33ms NACK timer wakes the session.
+    // Without NACK, no NACK timer wakes the session.
     r.direct_api()
         .stream_rx_by_mid(mid, None)
         .expect("stream rx")

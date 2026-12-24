@@ -247,7 +247,7 @@ pub fn twcc(data: &[u8]) -> Option<()> {
     let start = Instant::now();
     let mut now = start;
 
-    let mut send = TwccSendRegister::new(rng.usize(2000)? + 1);
+    let mut send = TwccSendRegister::new(Duration::from_millis(rng.u64(4000)?));
     let mut bwe = Bwe::new(Bitrate::kbps(rng.u64(10_000)? + 30));
     bwe.set_bitrate(Bitrate::ZERO, Bitrate::kbps(rng.u64(10_000)? + 30));
     let mut probe: Option<ProbeClusterConfig> = None;
