@@ -396,7 +396,7 @@ fn rtc_poll_to_timeout(
                 other_netem.handle_input(NetemInput::Packet(time, packet));
             }
             Output::Event(v) => {
-                rtc.events.push((rtc.last, v));
+                rtc.events.push((time, v));
             }
         }
     }
