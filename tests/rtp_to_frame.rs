@@ -1030,8 +1030,10 @@ fn video_reorder_timeout_does_not_change_audio() -> Result<(), RtcError> {
         );
         t.tick(t.now)?;
     }
-    t.advance_to(t.now + Duration::from_millis(500))?;
+    // Audio waits for its own timeout, one second.
+    t.advance_to(t.now + Duration::from_millis(900))?;
     assert_eq!(t.received_frames(), [(100, 100, true)]);
-    assert_ne!(t.receiver.last_timeout_reason(), Reason::ReceiveReorder);
+    t.advance_to(t.now + Duration::from_millis(200))?;
+    assert_eq!(t.received_frames(), [(100, 100, true), (102, 102, false)]);
     Ok(())
 }

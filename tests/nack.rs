@@ -503,25 +503,23 @@ pub fn nack_retries_follow_measured_rtt_in_both_receive_modes() -> Result<(), Rt
             })
             .collect::<Vec<_>>();
         assert_eq!(nacks.len(), 5);
-        assert!(nacks[0] - gap_detected <= Duration::from_millis(33));
+        assert!(nacks[0] - gap_detected <= Duration::from_millis(10));
         assert!(
             nacks.windows(2).all(|pair| {
                 let spacing = pair[1] - pair[0];
                 (Duration::from_millis(200)..=Duration::from_millis(250)).contains(&spacing)
             }),
-            "retries must follow the measured RTT, not the default or the poll interval: {nacks:?}"
+            "retries must follow the measured RTT, not the default: {nacks:?}"
         );
     }
 
     Ok(())
 }
 
-/// A receiver whose NACK-enabled streams are paused and have no pending retries must not keep
-/// scheduling `NACK_MIN_INTERVAL` wakeups. Previously
-/// `Session::nack_at` only checked whether *any* stream had NACK enabled, so an idle session woke
-/// on every NACK interval for as long as it lived. Once RTP resumes, the NACK timer must come back.
+/// A receiver that misses no packet must never be woken for NACK, neither while it receives nor
+/// once the stream is paused.
 #[test]
-pub fn nack_timer_stops_while_receive_paused() -> Result<(), RtcError> {
+pub fn nack_timer_rests_without_loss() -> Result<(), RtcError> {
     init_log();
     init_crypto_default();
 
@@ -556,52 +554,20 @@ pub fn nack_timer_stops_while_receive_paused() -> Result<(), RtcError> {
         );
     };
 
-    let mut nack_while_receiving = 0;
+    let mut nacks = 0;
     for index in 0..100 {
         write(&mut l, index);
         progress(&mut l, &mut r)?;
-        if r.last_timeout_reason() == Reason::Nack {
-            nack_while_receiving += 1;
-        }
-    }
-    assert!(
-        nack_while_receiving > 0,
-        "NACK timer should be armed while receiving"
-    );
-
-    // Stop sending. Let the receive stream pass the (default 1.5s) pause threshold.
-    let paused_after = l.duration() + Duration::from_secs(3);
-    while l.duration() < paused_after {
-        progress(&mut l, &mut r)?;
+        nacks += usize::from(r.last_timeout_reason() == Reason::Nack);
     }
 
-    // While paused, r must never be woken for NACK.
-    let idle_until = l.duration() + Duration::from_secs(10);
-    let mut nack_while_paused = 0;
+    // Stop sending, for longer than the (default 1.5s) pause threshold.
+    let idle_until = l.duration() + Duration::from_secs(5);
     while l.duration() < idle_until {
         progress(&mut l, &mut r)?;
-        if r.last_timeout_reason() == Reason::Nack {
-            nack_while_paused += 1;
-        }
+        nacks += usize::from(r.last_timeout_reason() == Reason::Nack);
     }
-    assert_eq!(
-        nack_while_paused, 0,
-        "NACK timer must not be armed while all NACK streams are paused"
-    );
-
-    // Resume sending: the NACK timer comes back.
-    let mut nack_after_resume = 0;
-    for index in 100..200 {
-        write(&mut l, index);
-        progress(&mut l, &mut r)?;
-        if r.last_timeout_reason() == Reason::Nack {
-            nack_after_resume += 1;
-        }
-    }
-    assert!(
-        nack_after_resume > 0,
-        "NACK timer should be re-armed when RTP resumes"
-    );
+    assert_eq!(nacks, 0, "NACK timer must rest while no packet is missing");
 
     Ok(())
 }

@@ -18,7 +18,14 @@ const NACK_RETRY_MARGIN: Duration = Duration::from_millis(5);
 
 /// The shortest time between two requests for a packet. On a fast network, retries that only
 /// wait for the RTT would all be lost in one short outage, such as a moment without Wi-Fi.
-const NACK_RETRY_MIN_INTERVAL: Duration = Duration::from_millis(33);
+const NACK_RETRY_MIN_INTERVAL: Duration = Duration::from_millis(40);
+
+/// How long a request waits after the last one, on a path with this RTT.
+fn retry_interval(rtt: Option<Duration>) -> Duration {
+    rtt.unwrap_or(DEFAULT_RTT)
+        .saturating_add(NACK_RETRY_MARGIN)
+        .max(NACK_RETRY_MIN_INTERVAL)
+}
 
 /// Circular buffer size
 const BUFFER_SIZE: u64 = MAX_MISORDER + 1;
@@ -202,6 +209,7 @@ impl NackRegister {
     /// Whether a missing packet still has NACK attempts remaining.
     ///
     /// Includes retries that are waiting for their RTT deadline.
+    #[cfg(test)]
     pub fn has_pending_nacks(&self) -> bool {
         let Some(active) = &self.active else {
             return false;
@@ -213,17 +221,14 @@ impl NackRegister {
     /// Create NACK reports for packets whose requests are due.
     ///
     /// First requests are immediately eligible. Retries wait one receive-stream RTT plus
-    /// 5 ms, using 100 ms until RTT is known, and at least 33 ms. Only included packets
+    /// 5 ms, using 100 ms until RTT is known, and at least 40 ms. Only included packets
     /// consume an attempt.
     pub fn nack_reports(
         &mut self,
         now: Instant,
         rtt: Option<Duration>,
     ) -> Option<impl Iterator<Item = Nack>> {
-        let retry_interval = rtt
-            .unwrap_or(DEFAULT_RTT)
-            .saturating_add(NACK_RETRY_MARGIN)
-            .max(NACK_RETRY_MIN_INTERVAL);
+        let retry_interval = retry_interval(rtt);
         let Range { start, end } = self.active.clone()?;
         let start =
             (*start..=*end).find(|s| self.packet((*s).into()).is_nack_due(now, retry_interval))?;
@@ -245,6 +250,17 @@ impl NackRegister {
                 }
             }),
         )
+    }
+
+    /// When the next retry is due, or None when no requested packet has an attempt left.
+    pub fn next_retry(&self, rtt: Option<Duration>) -> Option<Instant> {
+        let active = self.active.as_ref()?;
+        let last_nack_at = (*active.start..=*active.end)
+            .map(|seq| self.packet(seq.into()))
+            .filter(|packet| packet.needs_nack())
+            .filter_map(|packet| packet.last_nack_at)
+            .min()?;
+        Some(last_nack_at + retry_interval(rtt))
     }
 
     /// Deadline for abandoning missing packets in a candidate's preceding sequence range.
@@ -319,7 +335,7 @@ mod test {
                 assert_eq!(reg.recovery_deadline(10.into()..12.into(), base, rtt), None);
                 assert_eq!(nack_entries(&mut reg, now, rtt).len(), 1);
                 if attempt < 4 {
-                    now += (measured + Duration::from_millis(5)).max(Duration::from_millis(33));
+                    now += (measured + Duration::from_millis(5)).max(Duration::from_millis(40));
                 }
             }
             let deadline = Some(now + measured * 3);
@@ -383,8 +399,8 @@ mod test {
     fn nack_retry_deadlines_and_limit() {
         for (rtt, interval_ms) in [
             (None, 105),
-            (Some(Duration::ZERO), 33),
-            (Some(Duration::from_millis(20)), 33),
+            (Some(Duration::ZERO), 40),
+            (Some(Duration::from_millis(20)), 40),
             (Some(Duration::from_millis(40)), 45),
             (Some(Duration::from_millis(250)), 255),
         ] {
