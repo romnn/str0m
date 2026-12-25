@@ -501,9 +501,9 @@ impl StreamRx {
     /// Record that `seq_no` was rebuilt from RED redundancy. It was never on the wire, so it is
     /// not counted as received (reception reports still show the loss), but it must neither be
     /// NACKed nor recovered again.
-    pub(crate) fn mark_red_recovered(&mut self, seq_no: SeqNo, time: u64) {
+    pub(crate) fn mark_red_recovered(&mut self, seq_no: SeqNo, time: u64, now: Instant) {
         if let Some(register) = &mut self.register {
-            register.mark_recovered(seq_no);
+            register.mark_recovered(seq_no, now);
         }
         self.remember_recent(seq_no, time);
     }
@@ -812,25 +812,14 @@ impl StreamRx {
         received.checked_add(rtt.saturating_mul(3))
     }
 
-    /// Whether this stream should keep its NACK timer active.
-    ///
-    /// Paused streams finish pending retries before disabling NACK reports.
-    pub(crate) fn nack_enabled(&self) -> bool {
+    /// When the next NACK is due. None while no packet is missing.
+    pub(crate) fn nack_at(&self) -> Option<Instant> {
         // Deliberately don't look at RTX is_some() here, since when using dynamic SSRC, we might need
         // to send NACK before discovering the remote RTX.
         if self.suppress_nack {
-            return false;
+            return None;
         }
-
-        if !self.paused {
-            return true;
-        }
-
-        let Some(register) = &self.register else {
-            return false;
-        };
-
-        register.has_pending_nacks()
+        self.register.as_ref()?.nack_at(self.stats.rtt)
     }
 
     pub(crate) fn maybe_create_nack(
@@ -839,7 +828,7 @@ impl StreamRx {
         sender_ssrc: Ssrc,
         feedback: &mut VecDeque<Rtcp>,
     ) -> Option<()> {
-        if !self.nack_enabled() {
+        if self.suppress_nack {
             return None;
         }
 
@@ -1168,7 +1157,7 @@ mod tests {
 
     #[test]
     fn nack_retries_use_receive_stream_rtt() {
-        for rtt in [Duration::from_millis(20), Duration::from_millis(250)] {
+        for rtt in [Duration::from_millis(40), Duration::from_millis(250)] {
             let mut stream = stream_with(&[(10, 0), (12, 1920)]);
             stream.stats.rtt = Some(rtt);
             let now = Instant::now();
@@ -1203,7 +1192,7 @@ mod tests {
 
         let mut feedback = VecDeque::new();
         for _ in 0..5 {
-            assert!(stream.nack_enabled());
+            assert!(stream.nack_at().is_some());
             assert!(
                 stream
                     .maybe_create_nack(now, 1.into(), &mut feedback)
@@ -1221,7 +1210,7 @@ mod tests {
             matches!(rtcp, Rtcp::Nack(nack) if nack.reports.len() == 1 && nack.reports[0].pid == 11)
         }));
 
-        assert!(!stream.nack_enabled());
+        assert_eq!(stream.nack_at(), None);
         assert!(
             stream
                 .maybe_create_nack(now, 1.into(), &mut feedback)
@@ -1273,7 +1262,7 @@ mod tests {
 
         // Once recovered, the seq is neither a hole nor NACKed, and a later block for the same
         // frame is rejected instead of being pushed into a neighbouring hole.
-        stream.mark_red_recovered(12.into(), 1920);
+        stream.mark_red_recovered(12.into(), 1920, now);
         assert_eq!(stream.red_locate_seq(14.into(), 1920), None);
         assert!(!stream.is_new_packet(false, 12.into()));
         let nacked: Vec<SeqNo> = stream

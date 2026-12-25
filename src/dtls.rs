@@ -392,7 +392,7 @@ mod tests {
             }
             if let Some(packet) = from.dtls.poll_packet() {
                 to.failed |= to.dtls.handle_receive(&packet).is_err();
-            } else if timeouts_in_a_row == 2 {
+            } else if timeouts_in_a_row >= 2 {
                 break;
             }
         }

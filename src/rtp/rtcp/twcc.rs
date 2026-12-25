@@ -1047,10 +1047,10 @@ impl<'a> TryFrom<&'a [u8]> for PacketChunk {
 
 #[derive(Debug)]
 pub struct TwccSendRegister {
-    /// How many send records to keep.
-    keep: usize,
+    /// How long to keep a send record, waiting for its feedback.
+    keep: Duration,
 
-    /// Circular buffer of send records.
+    /// Send records in the order sent.
     queue: VecDeque<TwccSendRecord>,
 
     /// 0 offset for remote time in Twcc structs.
@@ -1202,8 +1202,12 @@ pub struct TwccRecvReport {
     apply_report_counter: u64,
 }
 
+/// The most packets that wait for feedback. A report names a packet by the low 16 bits of its
+/// number, which are extended to the closest number to the last packet sent.
+const MAX_SEND_RECORDS: usize = 1 << 15;
+
 impl TwccSendRegister {
-    pub fn new(keep: usize) -> Self {
+    pub fn new(keep: Duration) -> Self {
         TwccSendRegister {
             keep,
             queue: VecDeque::new(),
@@ -1214,6 +1218,13 @@ impl TwccSendRegister {
     }
 
     pub fn register_seq(&mut self, packet_id: TwccPacketId, now: Instant, size: usize) {
+        while let Some(oldest) = self.queue.front() {
+            let age = now.saturating_duration_since(oldest.local_send_time);
+            if age <= self.keep && self.queue.len() < MAX_SEND_RECORDS {
+                break;
+            }
+            self.queue.pop_front();
+        }
         self.last_registered = packet_id.seq();
         self.queue.push_back(TwccSendRecord {
             packet_id,
@@ -1224,9 +1235,6 @@ impl TwccSendRegister {
             // The recv report, derived from TWCC feedback later.
             recv_report: None,
         });
-        while self.queue.len() > self.keep {
-            self.queue.pop_front();
-        }
     }
 
     /// Apply a TWCC RTCP report.
@@ -1351,9 +1359,8 @@ impl TwccSendRegister {
 
     /// Calculate the egress loss for given time window.
     ///
-    /// **Note:** The register only keeps a limited number of records and using `duration` values
-    /// larger than ~1-2 seconds is liable to be inaccurate since some packets sent might have already
-    /// been evicted from the register.
+    /// **Note:** The register only keeps records for a limited time, so a `duration` longer than
+    /// that covers only the packets still in the register.
     pub fn loss(&self, duration: Duration, now: Instant) -> Option<f32> {
         // Consider only packets in the span specified by the caller
         let lower_bound = now - duration;
@@ -1643,6 +1650,31 @@ mod test {
     }
 
     #[test]
+    fn late_report_at_a_high_bitrate_still_finds_its_packets() {
+        let start = Instant::now();
+        let mut reg = TwccSendRegister::new(Duration::from_secs(3));
+
+        // 100 Mbit/s for half a second, while a full queue on the way delays the feedback.
+        let mut now = start;
+        for seq in 0..5_000 {
+            now = start + Duration::from_micros(100) * seq;
+            reg.register_seq(TwccPacketId::new(u64::from(seq)), now, 1200);
+        }
+
+        assert_eq!(reg.apply_report(received(0, 4), now).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn packets_sent_at_one_instant_do_not_pile_up() {
+        let now = Instant::now();
+        let mut reg = TwccSendRegister::new(Duration::from_secs(3));
+        for seq in 0..40_000 {
+            reg.register_seq(TwccPacketId::new(seq), now, 0);
+        }
+        assert_eq!(reg.queue.len(), MAX_SEND_RECORDS);
+    }
+
+    #[test]
     fn report_from_before_the_first_seq_does_not_overflow() {
         let now = Instant::now();
         // Cross sequence 0 both within a chunk and between chunks.
@@ -1650,7 +1682,7 @@ mod test {
             vec![Run(ReceivedSmallDelta, 4)],
             vec![Run(ReceivedSmallDelta, 2), Run(ReceivedSmallDelta, 2)],
         ] {
-            let mut reg = TwccSendRegister::new(25);
+            let mut reg = TwccSendRegister::new(Duration::from_secs(3));
             for seq in 0..4 {
                 reg.register_seq(TwccPacketId::new(seq), now, 0);
             }
@@ -2180,7 +2212,7 @@ mod test {
 
     #[test]
     fn test_send_register_apply_report_for_old_seq_numbers() {
-        let mut reg = TwccSendRegister::new(25);
+        let mut reg = TwccSendRegister::new(Duration::from_micros(360));
         let mut now = Instant::now();
 
         for i in 0..50 {
@@ -2231,12 +2263,7 @@ mod test {
         );
         let iter = iter.unwrap();
 
-        for record in iter {
-            assert!(
-                record.recv_report.is_some(),
-                "Report should have recorded recv_report"
-            );
-        }
+        assert_eq!(iter.map(|r| *r.seq()).collect::<Vec<_>>(), [25, 26, 27]);
     }
 
     #[test]
@@ -2389,7 +2416,7 @@ mod test {
 
     #[test]
     fn test_twcc_register_send_records() {
-        let mut reg = TwccSendRegister::new(25);
+        let mut reg = TwccSendRegister::new(Duration::from_secs(3));
         let mut now = Instant::now();
         for i in 0..25 {
             reg.register_seq(TwccPacketId::new(i), now, 0);
@@ -2447,7 +2474,7 @@ mod test {
 
     #[test]
     fn test_twcc_send_register_report_deep_in_queue() {
-        let mut reg = TwccSendRegister::new(1000);
+        let mut reg = TwccSendRegister::new(Duration::from_secs(3));
         let mut now = Instant::now();
         for i in 0..1000 {
             reg.register_seq(TwccPacketId::new(i), now, 0);
@@ -2466,7 +2493,8 @@ mod test {
 
     #[test]
     fn test_twcc_send_register_report_before_queue() {
-        let mut reg = TwccSendRegister::new(25);
+        // One packet every 15 µs, so this keeps the last 25.
+        let mut reg = TwccSendRegister::new(Duration::from_micros(24 * 15));
         let mut now = Instant::now();
         for i in 0..50 {
             reg.register_seq(TwccPacketId::new(i), now, 0);
@@ -2479,7 +2507,7 @@ mod test {
 
     #[test]
     fn test_twcc_send_register_loss() {
-        let mut reg = TwccSendRegister::new(25);
+        let mut reg = TwccSendRegister::new(Duration::from_secs(3));
         let mut now = Instant::now();
         for i in 0..9 {
             reg.register_seq(TwccPacketId::new(i), now, 0);
@@ -2561,7 +2589,7 @@ mod test {
     fn no_acked_duplicates_when_reordered() {
         let now = Instant::now();
         let mut twcc_gen = TwccRecvRegister::new(1000);
-        let mut twcc_handler = TwccSendRegister::new(1000);
+        let mut twcc_handler = TwccSendRegister::new(Duration::from_secs(3));
 
         twcc_handler.register_seq(TwccPacketId::new(1), now + Duration::from_millis(1), 0);
         twcc_handler.register_seq(TwccPacketId::new(2), now + Duration::from_millis(2), 0);
