@@ -5,12 +5,17 @@ use netem::{Input as NetemInput, NetemConfig, Output as NetemOutput, Probability
 use str0m::format::Codec;
 use str0m::media::MediaKind;
 use str0m::net::Receive;
-use str0m::rtp::rtcp::Rtcp;
+use str0m::rtp::rtcp::{Nack, Rtcp};
 use str0m::rtp::{ExtensionValues, RawPacket, RtpWrite, SeqNo, Ssrc};
 use str0m::{Event, Input, Output, Reason, Rtc, RtcError};
 
 mod common;
 use common::{connect_l_r, connect_l_r_with_rtc, init_crypto_default, init_log, progress};
+
+fn requests(nack: &Nack, seq: u64) -> bool {
+    let mut requested = nack.reports.iter().flat_map(|r| r.into_iter(seq.into()));
+    requested.any(|s| *s == seq)
+}
 
 #[test]
 fn nack_receive_retransmits_without_another_timeout() -> Result<(), RtcError> {
@@ -51,7 +56,7 @@ fn nack_receive_retransmits_without_another_timeout() -> Result<(), RtcError> {
     let deadline = l.duration() + Duration::from_millis(50);
     while !r.events.iter().any(|(_, event)| {
         matches!(event.as_raw_packet(), Some(RawPacket::RtcpTx(Rtcp::Nack(n)))
-            if n.reports.iter().any(|entry| entry.into_iter(47_020.into()).any(|seq| *seq == 47_020)))
+            if requests(n, 47_020))
     }) {
         assert!(
             l.duration() < deadline,
@@ -86,7 +91,7 @@ fn nack_receive_retransmits_without_another_timeout() -> Result<(), RtcError> {
                 Output::Transmit(_) => transmitted = true,
                 Output::Event(event) => {
                     nack |= matches!(event.as_raw_packet(), Some(RawPacket::RtcpRx(Rtcp::Nack(n)))
-                        if n.reports.iter().any(|entry| entry.into_iter(47_020.into()).any(|seq| *seq == 47_020)));
+                        if requests(n, 47_020));
                     retransmitted |= matches!(event.as_raw_packet(), Some(RawPacket::RtpTx(h, _))
                         if h.ssrc == rtx);
                 }

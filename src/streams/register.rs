@@ -4,15 +4,9 @@ use crate::rtp_::{Nack, ReceptionReport, SeqNo};
 
 use super::register_nack::NackRegister;
 
-/// How long a missing packet may only be late before it is requested.
-const REORDER_TOLERANCE: Duration = Duration::from_millis(5);
-
 #[derive(Debug)]
 pub struct ReceiverRegister {
     nack: NackRegister,
-
-    /// When the next request for a missing packet is due. None while there is nothing to request.
-    nack_at: Option<Instant>,
 
     /// First sequence number received
     first: Option<SeqNo>,
@@ -74,7 +68,6 @@ impl ReceiverRegister {
     pub fn new(max_seq_no: Option<SeqNo>) -> Self {
         ReceiverRegister {
             nack: NackRegister::new(max_seq_no),
-            nack_at: None,
             first: None,
             count: 0,
             time_point_prior: None,
@@ -91,8 +84,8 @@ impl ReceiverRegister {
     /// Mark `seq` as present without counting it as received: it was rebuilt from redundancy
     /// (RFC 2198 RED) rather than arriving on the wire. It will no longer be NACKed or accepted
     /// as new, while `count` (and thus the reception report loss) still reflects wire loss.
-    pub fn mark_recovered(&mut self, seq: SeqNo) {
-        self.nack.update(seq);
+    pub fn mark_recovered(&mut self, seq: SeqNo, now: Instant) {
+        self.nack.receive(seq, now);
     }
 
     pub fn update(
@@ -107,19 +100,7 @@ impl ReceiverRegister {
             self.first = Some(seq);
         }
 
-        if self
-            .nack
-            .max_seq()
-            .is_some_and(|max| seq.saturating_sub(*max) > 1)
-        {
-            let first_request = arrival + REORDER_TOLERANCE;
-            self.nack_at = Some(
-                self.nack_at
-                    .map_or(first_request, |at| at.min(first_request)),
-            );
-        }
-
-        let new = self.nack.update(seq);
+        let new = self.nack.receive(seq, arrival);
 
         if new {
             self.count += 1;
@@ -141,18 +122,17 @@ impl ReceiverRegister {
         self.nack.recovery_deadline(range, received, rtt)
     }
 
-    pub fn nack_at(&self) -> Option<Instant> {
-        self.nack_at
+    pub fn nack_at(&self, rtt: Option<Duration>) -> Option<Instant> {
+        self.nack.nack_at(rtt)
     }
 
-    /// Generates a NACK report, once it is due.
-    pub fn nack_report(&mut self, now: Instant, rtt: Option<Duration>) -> Option<Vec<Nack>> {
-        if now < self.nack_at? {
-            return None;
-        }
-        let reports = self.nack.nack_reports(now, rtt).map(Iterator::collect);
-        self.nack_at = self.nack.next_retry(rtt);
-        reports
+    /// Generates a NACK report
+    pub fn nack_report(
+        &mut self,
+        now: Instant,
+        rtt: Option<Duration>,
+    ) -> Option<impl Iterator<Item = Nack>> {
+        self.nack.nack_reports(now, rtt)
     }
 
     /// Create a new reception report.
@@ -182,7 +162,6 @@ impl ReceiverRegister {
 
     pub fn clear(&mut self, max_seq_no: Option<SeqNo>) {
         self.nack = NackRegister::new(max_seq_no);
-        self.nack_at = None;
         self.count = 0;
         self.first = None;
         self.time_point_prior = None;
@@ -321,7 +300,7 @@ fn expected(first: SeqNo, last: SeqNo) -> i64 {
 mod test {
     use std::time::{Duration, Instant};
 
-    use crate::streams::register::{REORDER_TOLERANCE, ReceiverRegister, expected, packets_lost};
+    use crate::streams::register::{ReceiverRegister, expected, packets_lost};
 
     #[test]
     fn clearing_register_resets_nack_timing() {
@@ -329,13 +308,13 @@ mod test {
         let now = Instant::now();
         reg.update(10.into(), now, 0, 90_000, false);
         reg.update(12.into(), now, 3000, 90_000, false);
-        let due = now + REORDER_TOLERANCE;
+        let due = now + Duration::from_millis(5);
         assert!(reg.nack_report(due, None).is_some());
         assert!(reg.nack_report(due, None).is_none());
         reg.clear(Some(10.into()));
-        assert_eq!(reg.nack_at(), None);
+        assert_eq!(reg.nack_at(None), None);
         reg.update(12.into(), now, 3000, 90_000, false);
-        let nacks = reg.nack_report(due, None).expect("fresh loss");
+        let nacks: Vec<_> = reg.nack_report(due, None).expect("fresh loss").collect();
         assert_eq!(nacks[0].reports[0].pid, 11);
     }
 
@@ -344,7 +323,6 @@ mod test {
         let mut reg = ReceiverRegister::new(None);
         let start = Instant::now();
         let ms = Duration::from_millis;
-        let rtt = Some(ms(100));
         let receive = |reg: &mut ReceiverRegister, seq: u64, at| {
             reg.update(seq.into(), at, 0, 90_000, false);
         };
@@ -353,24 +331,32 @@ mod test {
         for seq in 10..20 {
             receive(&mut reg, seq, start);
         }
-        assert_eq!(reg.nack_at(), None);
+        assert_eq!(reg.nack_at(None), None);
 
-        // A packet that is only late is not requested.
+        // Nor once a late packet has arrived. The next gap waits its own time.
         receive(&mut reg, 21, start);
-        assert_eq!(reg.nack_at(), Some(start + ms(5)));
-        assert!(reg.nack_report(start + ms(4), rtt).is_none());
+        assert_eq!(reg.nack_at(None), Some(start + ms(5)));
         receive(&mut reg, 20, start + ms(4));
-        assert!(reg.nack_report(start + ms(5), rtt).is_none());
-        assert_eq!(reg.nack_at(), None);
+        assert_eq!(reg.nack_at(None), None);
+        receive(&mut reg, 23, start + ms(4));
+        assert_eq!(reg.nack_at(None), Some(start + ms(9)));
+        assert!(reg.nack_report(start + ms(9), None).is_some());
 
-        // The retry of one packet does not hold back the first request for another.
-        receive(&mut reg, 23, start + ms(10));
-        assert!(reg.nack_report(start + ms(15), rtt).is_some());
-        assert_eq!(reg.nack_at(), Some(start + ms(120)));
+        // The retry follows the RTT known by now, not the one at the request.
+        assert_eq!(reg.nack_at(None), Some(start + ms(9 + 105)));
+        assert_eq!(reg.nack_at(Some(ms(60))), Some(start + ms(9 + 65)));
+
+        // It does not hold back the first request for another packet.
         receive(&mut reg, 25, start + ms(20));
-        assert_eq!(reg.nack_at(), Some(start + ms(25)));
-        assert!(reg.nack_report(start + ms(25), rtt).is_some());
-        assert_eq!(reg.nack_at(), Some(start + ms(120)));
+        assert_eq!(reg.nack_at(None), Some(start + ms(25)));
+        assert!(reg.nack_report(start + ms(25), None).is_some());
+        assert_eq!(reg.nack_at(None), Some(start + ms(9 + 105)));
+
+        // A frame rebuilt from redundancy is not requested again.
+        reg.mark_recovered(22.into(), start + ms(30));
+        assert_eq!(reg.nack_at(None), Some(start + ms(25 + 105)));
+        reg.mark_recovered(24.into(), start + ms(30));
+        assert_eq!(reg.nack_at(None), None);
     }
 
     #[test]
