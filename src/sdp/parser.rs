@@ -248,7 +248,7 @@ where
         }),
         token(' '),
         not_sp().and_then(|s| {
-            s.as_str().try_into().map_err(|_| {
+            s.parse().map_err(|_| {
                 StreamErrorFor::<Input>::message_format(format!("invalid protocol: {}", s))
             })
         }),

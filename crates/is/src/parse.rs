@@ -27,7 +27,7 @@ fn parse_candidate_inner(s: &str) -> Result<Candidate, String> {
         .map_err(|e| format!("bad component-id: {e}"))?;
     let proto_str = iter.next().ok_or("missing protocol")?;
     let proto = proto_str
-        .try_into()
+        .parse()
         .map_err(|_| format!("invalid protocol: {proto_str}"))?;
     let prio: u32 = iter
         .next()

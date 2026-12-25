@@ -82,10 +82,10 @@ impl FromStr for TcpType {
     }
 }
 
-impl TryFrom<&str> for Protocol {
-    type Error = ();
+impl FromStr for Protocol {
+    type Err = ();
 
-    fn try_from(proto: &str) -> Result<Self, Self::Error> {
+    fn from_str(proto: &str) -> Result<Self, Self::Err> {
         let proto = proto.to_lowercase();
         match proto.as_str() {
             "udp" => Ok(Protocol::Udp),
