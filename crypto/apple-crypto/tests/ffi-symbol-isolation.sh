@@ -67,6 +67,9 @@ assert text.count(old) == 1
 path.write_text(text.replace(old, new, 1))
 
 probe = scratch / "probe"
+# The lockfile names the patched packages, which only the same patches find.
+manifest = (repo / "Cargo.toml").read_text()
+patches = manifest[manifest.index("[patch.crates-io]"):]
 original = json.dumps(str(repo / "crypto/apple-crypto"))
 other = json.dumps(str(copy / "crypto/apple-crypto"))
 (probe / "Cargo.toml").write_text(f'''[package]
@@ -77,7 +80,8 @@ edition = "2024"
 [dependencies]
 original = {{ package = "str0m-apple-crypto", path = {original} }}
 other = {{ package = "str0m-apple-crypto", path = {other} }}
-''')
+
+{patches}''')
 check = '''let actual = PROVIDER::default_provider().sha256_provider.sha256(b"abc");
     assert_eq!(actual[0], 0xba);'''
 for name, providers in [("original", ["original"]), ("other", ["other"]),
