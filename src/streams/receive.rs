@@ -501,9 +501,9 @@ impl StreamRx {
     /// Record that `seq_no` was rebuilt from RED redundancy. It was never on the wire, so it is
     /// not counted as received (reception reports still show the loss), but it must neither be
     /// NACKed nor recovered again.
-    pub(crate) fn mark_red_recovered(&mut self, seq_no: SeqNo, time: u64) {
+    pub(crate) fn mark_red_recovered(&mut self, seq_no: SeqNo, time: u64, now: Instant) {
         if let Some(register) = &mut self.register {
-            register.mark_recovered(seq_no);
+            register.mark_recovered(seq_no, now);
         }
         self.remember_recent(seq_no, time);
     }
@@ -819,7 +819,7 @@ impl StreamRx {
         if self.suppress_nack {
             return None;
         }
-        self.register.as_ref()?.nack_at()
+        self.register.as_ref()?.nack_at(self.stats.rtt)
     }
 
     pub(crate) fn maybe_create_nack(
@@ -1262,7 +1262,7 @@ mod tests {
 
         // Once recovered, the seq is neither a hole nor NACKed, and a later block for the same
         // frame is rejected instead of being pushed into a neighbouring hole.
-        stream.mark_red_recovered(12.into(), 1920);
+        stream.mark_red_recovered(12.into(), 1920, now);
         assert_eq!(stream.red_locate_seq(14.into(), 1920), None);
         assert!(!stream.is_new_packet(false, 12.into()));
         let nacked: Vec<SeqNo> = stream

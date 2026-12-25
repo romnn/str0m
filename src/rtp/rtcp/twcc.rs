@@ -1218,6 +1218,13 @@ impl TwccSendRegister {
     }
 
     pub fn register_seq(&mut self, packet_id: TwccPacketId, now: Instant, size: usize) {
+        while let Some(oldest) = self.queue.front() {
+            let age = now.saturating_duration_since(oldest.local_send_time);
+            if age <= self.keep && self.queue.len() < MAX_SEND_RECORDS {
+                break;
+            }
+            self.queue.pop_front();
+        }
         self.last_registered = packet_id.seq();
         self.queue.push_back(TwccSendRecord {
             packet_id,
@@ -1228,13 +1235,6 @@ impl TwccSendRegister {
             // The recv report, derived from TWCC feedback later.
             recv_report: None,
         });
-        while let Some(oldest) = self.queue.front() {
-            let age = now.saturating_duration_since(oldest.local_send_time);
-            if age <= self.keep && self.queue.len() <= MAX_SEND_RECORDS {
-                break;
-            }
-            self.queue.pop_front();
-        }
     }
 
     /// Apply a TWCC RTCP report.

@@ -806,7 +806,7 @@ impl Session {
                 // It is not counted as received (it was lost on the wire), so reception reports
                 // still carry the real loss. `red_locate_seq` now rejects this seq, which also
                 // dedups a malformed packet repeating the same offset.
-                stream.mark_red_recovered(rec_seq, numer);
+                stream.mark_red_recovered(rec_seq, numer, now);
 
                 let rec_time = MediaTime::new(numer, clock_rate);
                 let mut rec_header = header.clone();

@@ -13,6 +13,9 @@ const MAX_MISORDER: u64 = 1024;
 /// The max number of NACKs we perform for a single packet
 const MAX_NACKS: u8 = 5;
 
+/// How long a missing packet may only be late before it is requested.
+const REORDER_TOLERANCE: Duration = Duration::from_millis(5);
+
 pub(super) const DEFAULT_RTT: Duration = Duration::from_millis(100);
 const NACK_RETRY_MARGIN: Duration = Duration::from_millis(5);
 
@@ -43,7 +46,8 @@ pub struct NackRegister {
 struct PacketStatus {
     received: bool,
     nack_count: u8,
-    last_nack_at: Option<Instant>,
+    /// When the packet was last requested, or found missing if it was not requested yet.
+    waiting_since: Option<Instant>,
 }
 
 impl PacketStatus {
@@ -51,23 +55,32 @@ impl PacketStatus {
         !self.received && self.nack_count < MAX_NACKS
     }
 
-    fn is_nack_due(&self, now: Instant, retry_interval: Duration) -> bool {
-        self.needs_nack()
-            && self
-                .last_nack_at
-                .is_none_or(|last| now.saturating_duration_since(last) >= retry_interval)
+    /// When the next request for this packet is due. None when it is not to be requested.
+    fn nack_at(&self, rtt: Option<Duration>) -> Option<Instant> {
+        if !self.needs_nack() {
+            return None;
+        }
+        let wait = match self.nack_count {
+            0 => REORDER_TOLERANCE,
+            _ => retry_interval(rtt),
+        };
+        Some(self.waiting_since? + wait)
+    }
+
+    fn is_nack_due(&self, now: Instant, rtt: Option<Duration>) -> bool {
+        self.nack_at(rtt).is_some_and(|at| now >= at)
     }
 
     fn mark_nacked(&mut self, now: Instant) {
         self.nack_count += 1;
-        self.last_nack_at = Some(now);
+        self.waiting_since = Some(now);
     }
 
     fn mark_received(&mut self) -> bool {
         let new = !self.received;
         self.received = true;
         self.nack_count = 0;
-        self.last_nack_at = None;
+        self.waiting_since = None;
         new
     }
 
@@ -81,18 +94,15 @@ struct NackIterator<'a> {
     next: u64,
     end: u64,
     now: Instant,
-    retry_interval: Duration,
+    rtt: Option<Duration>,
 }
 
 impl<'a> Iterator for NackIterator<'a> {
     type Item = NackEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next = (self.next..=self.end).find(|s| {
-            self.reg
-                .packet((*s).into())
-                .is_nack_due(self.now, self.retry_interval)
-        })?;
+        self.next = (self.next..=self.end)
+            .find(|s| self.reg.packet((*s).into()).is_nack_due(self.now, self.rtt))?;
 
         let mut entry = NackEntry {
             pid: self.next as u16,
@@ -104,7 +114,7 @@ impl<'a> Iterator for NackIterator<'a> {
 
         for (i, s) in (self.next..self.end).take(16).enumerate() {
             let packet = self.reg.packet_mut(s.into());
-            if packet.is_nack_due(self.now, self.retry_interval) {
+            if packet.is_nack_due(self.now, self.rtt) {
                 packet.mark_nacked(self.now);
                 entry.blp |= 1 << i
             }
@@ -146,7 +156,10 @@ impl NackRegister {
         !self.packet(seq).received || seq > active.end
     }
 
-    pub fn update(&mut self, seq: SeqNo) -> bool {
+    /// Marks `seq` as received, and the packets skipped before it as missing since `now`.
+    ///
+    /// Returns whether it is new.
+    pub fn receive(&mut self, seq: SeqNo, now: Instant) -> bool {
         let Some(active) = self.active.clone() else {
             // automatically pick up the first seq number
             self.init_with_seq(seq);
@@ -188,6 +201,10 @@ impl NackRegister {
             }
         }
 
+        for skipped in active.end.saturating_add(1).max(*start)..*seq {
+            self.packet_mut(skipped.into()).waiting_since = Some(now);
+        }
+
         if (start..=end).contains(&seq) {
             self.packet_mut(seq).mark_received();
         }
@@ -206,32 +223,26 @@ impl NackRegister {
         self.active.as_ref().map(|a| a.end)
     }
 
-    /// Whether a missing packet still has NACK attempts remaining.
-    ///
-    /// Includes retries that are waiting for their RTT deadline.
-    #[cfg(test)]
-    pub fn has_pending_nacks(&self) -> bool {
-        let Some(active) = &self.active else {
-            return false;
-        };
-
-        (*active.start..=*active.end).any(|seq| self.packet(seq.into()).needs_nack())
+    /// When the next request for a missing packet is due. None when there is none to request.
+    pub fn nack_at(&self, rtt: Option<Duration>) -> Option<Instant> {
+        let active = self.active.as_ref()?;
+        (*active.start..=*active.end)
+            .filter_map(|seq| self.packet(seq.into()).nack_at(rtt))
+            .min()
     }
 
     /// Create NACK reports for packets whose requests are due.
     ///
-    /// First requests are immediately eligible. Retries wait one receive-stream RTT plus
-    /// 5 ms, using 100 ms until RTT is known, and at least 40 ms. Only included packets
-    /// consume an attempt.
+    /// First requests wait 5 ms, since the packet may only be late. Retries wait one
+    /// receive-stream RTT plus 5 ms, using 100 ms until RTT is known, and at least 40 ms.
+    /// Only included packets consume an attempt.
     pub fn nack_reports(
         &mut self,
         now: Instant,
         rtt: Option<Duration>,
     ) -> Option<impl Iterator<Item = Nack>> {
-        let retry_interval = retry_interval(rtt);
         let Range { start, end } = self.active.clone()?;
-        let start =
-            (*start..=*end).find(|s| self.packet((*s).into()).is_nack_due(now, retry_interval))?;
+        let start = (*start..=*end).find(|s| self.packet((*s).into()).is_nack_due(now, rtt))?;
 
         Some(
             ReportList::lists_from_iter(NackIterator {
@@ -239,7 +250,7 @@ impl NackRegister {
                 next: start,
                 end: *end,
                 now,
-                retry_interval,
+                rtt,
             })
             .into_iter()
             .map(|reports| {
@@ -250,17 +261,6 @@ impl NackRegister {
                 }
             }),
         )
-    }
-
-    /// When the next retry is due, or None when no requested packet has an attempt left.
-    pub fn next_retry(&self, rtt: Option<Duration>) -> Option<Instant> {
-        let active = self.active.as_ref()?;
-        let last_nack_at = (*active.start..=*active.end)
-            .map(|seq| self.packet(seq.into()))
-            .filter(|packet| packet.needs_nack())
-            .filter_map(|packet| packet.last_nack_at)
-            .min()?;
-        Some(last_nack_at + retry_interval(rtt))
     }
 
     /// Deadline for abandoning missing packets in a candidate's preceding sequence range.
@@ -285,7 +285,7 @@ impl NackRegister {
             if packet.needs_nack() {
                 return None;
             }
-            let at = packet.last_nack_at?.checked_add(grace)?;
+            let at = packet.waiting_since?.checked_add(grace)?;
             deadline = Some(deadline.map_or(at, |previous: Instant| previous.max(at)));
         }
         // Gaps outside the bounded NACK window and missing tail markers have no final
@@ -313,10 +313,18 @@ mod test {
     use std::ops::Range;
     use std::time::{Duration, Instant};
 
-    use crate::rtp_::NackEntry;
+    use crate::rtp_::{NackEntry, SeqNo};
     use crate::streams::register_nack::{BUFFER_SIZE, MAX_MISORDER};
+    use crate::util::already_happened;
 
     use super::NackRegister;
+
+    impl NackRegister {
+        /// Receives a packet long enough ago to request the ones missing before it.
+        fn update(&mut self, seq: SeqNo) -> bool {
+            self.receive(seq, already_happened())
+        }
+    }
 
     #[test]
     fn recovery_waits_for_final_nack_and_three_rtts() {
@@ -361,20 +369,20 @@ mod test {
     #[test]
     fn pending_nacks_follow_repair_and_retry_exhaustion() {
         let mut reg = NackRegister::new(None);
-        assert!(!reg.has_pending_nacks());
+        assert!(reg.nack_at(None).is_none());
 
         reg.update(10.into());
-        assert!(!reg.has_pending_nacks());
+        assert!(reg.nack_at(None).is_none());
 
         reg.update(12.into());
-        assert!(reg.has_pending_nacks());
+        assert!(reg.nack_at(None).is_some());
         reg.update(11.into());
-        assert!(!reg.has_pending_nacks());
+        assert!(reg.nack_at(None).is_none());
 
         reg.update(14.into());
         let mut now = Instant::now();
         for _ in 0..super::MAX_NACKS {
-            assert!(reg.has_pending_nacks());
+            assert!(reg.nack_at(None).is_some());
             let reports: Vec<_> = reg
                 .nack_reports(now, None)
                 .expect("pending retry")
@@ -383,7 +391,7 @@ mod test {
             assert_eq!(reports[0].reports[0].pid, 13);
             now += Duration::from_millis(105);
         }
-        assert!(!reg.has_pending_nacks());
+        assert!(reg.nack_at(None).is_none());
         assert!(reg.nack_reports(now, None).is_none());
     }
 
@@ -416,17 +424,17 @@ mod test {
                 if attempt > 0 {
                     assert!(nack_entries(&mut reg, due - Duration::from_nanos(1), rtt).is_empty());
                 }
-                assert!(reg.has_pending_nacks());
+                assert!(reg.nack_at(None).is_some());
                 assert_eq!(nack_entries(&mut reg, due, rtt), expected);
                 assert!(nack_entries(&mut reg, due, rtt).is_empty());
                 for seq in [11, 12] {
                     let packet = reg.packet(seq.into());
                     assert_eq!(packet.nack_count, attempt + 1);
-                    assert_eq!(packet.last_nack_at, Some(due));
+                    assert_eq!(packet.waiting_since, Some(due));
                 }
             }
 
-            assert!(!reg.has_pending_nacks());
+            assert!(reg.nack_at(None).is_none());
             assert!(nack_entries(&mut reg, now + interval * 10, rtt).is_empty());
         }
     }
@@ -447,7 +455,7 @@ mod test {
             nack_entries(&mut reg, now + Duration::from_millis(30), None),
             [NackEntry { pid: 13, blp: 0 }]
         );
-        assert_eq!(reg.packet(11.into()).last_nack_at, Some(now));
+        assert_eq!(reg.packet(11.into()).waiting_since, Some(now));
 
         reg.update(16.into());
         // 11 is due again and 15 is new, but 13 must not be included in the bitmask yet.
@@ -460,7 +468,7 @@ mod test {
         );
         assert_eq!(reg.packet(13.into()).nack_count, 1);
         assert_eq!(
-            reg.packet(13.into()).last_nack_at,
+            reg.packet(13.into()).waiting_since,
             Some(now + Duration::from_millis(30))
         );
         assert_eq!(
@@ -516,7 +524,7 @@ mod test {
         let packet = reg.packet(12.into());
         assert!(packet.received);
         assert_eq!(packet.nack_count, 0);
-        assert_eq!(packet.last_nack_at, None);
+        assert_eq!(packet.waiting_since, None);
         assert_eq!(
             nack_entries(&mut reg, now + Duration::from_millis(105), None),
             [NackEntry { pid: 11, blp: 0b10 }]
@@ -538,7 +546,6 @@ mod test {
         reg.update((reused + 1).into());
         assert_eq!(reg.as_index(11.into()), reg.as_index(reused.into()));
         assert_eq!(reg.packet(reused.into()).nack_count, 0);
-        assert_eq!(reg.packet(reused.into()).last_nack_at, None);
         assert_eq!(
             nack_entries(&mut reg, now, None),
             [NackEntry {
@@ -614,7 +621,7 @@ mod test {
             assert!(
                 !reg.packets[i].received
                     && reg.packets[i].nack_count == 0
-                    && reg.packets[i].last_nack_at.is_none(),
+                    && reg.packets[i].waiting_since.is_none(),
                 "dirty state at index {} outside of nack window {:?}",
                 i,
                 active,
