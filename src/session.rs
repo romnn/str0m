@@ -39,13 +39,9 @@ use crate::rtp_::{SrtpContext, Ssrc};
 use crate::rtp_::{TwccRecvRegister, TwccSendRegister};
 use crate::stats::StatsSnapshot;
 use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
-use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
+use crate::util::{Soonest, SystemTimeExt, already_happened};
 use crate::{Reason, net};
 use crate::{RtcConfig, RtcError};
-
-/// Minimum interval between NACK polls. A missing packet waits up to this long for its first
-/// request, which delays its frame. The NACK register spaces the retries.
-const NACK_MIN_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Delay between reports of TWCC. This is deliberately very low.
 const TWCC_INTERVAL: Duration = Duration::from_millis(50);
@@ -94,7 +90,6 @@ pub(crate) struct Session {
 
     srtp_rx: Option<SrtpContext>,
     srtp_tx: Option<SrtpContext>,
-    last_nack: Instant,
     last_twcc: Instant,
     twcc: u64,
     twcc_rx_register: TwccRecvRegister,
@@ -201,7 +196,6 @@ impl Session {
 
             srtp_rx: None,
             srtp_tx: None,
-            last_nack: already_happened(),
             last_twcc: already_happened(),
             twcc: 0,
             twcc_rx_register: TwccRecvRegister::new(100),
@@ -295,12 +289,9 @@ impl Session {
 
         let sender_ssrc = self.streams.first_ssrc_local();
 
-        let do_nack = now >= self.nack_at().unwrap_or(not_happening());
-
         self.streams.handle_timeout(
             now,
             sender_ssrc,
-            do_nack,
             &self.medias,
             StreamTimeoutConfig {
                 codecs: &self.codec_config,
@@ -339,10 +330,6 @@ impl Session {
                     ssrc: sender_ssrc,
                     blocks: vec![ReportBlock::Dlrr(Dlrr { items })],
                 }));
-        }
-
-        if do_nack {
-            self.last_nack = now;
         }
 
         let probe_media = self.handle_timeout_bwe(now);
@@ -1316,7 +1303,7 @@ impl Session {
 
         self.update_receive_recovery();
         let feedback_at = self.regular_feedback_at();
-        let nack_at = self.nack_at();
+        let nack_at = self.streams.nack_at();
         let twcc_at = self.twcc_at();
         let pacing_at = self.pacer.poll_timeout();
         let packetize_at = self.medias.iter().filter_map(|m| m.poll_timeout()).min();
@@ -1360,16 +1347,6 @@ impl Session {
 
     fn paused_at(&self) -> Option<Instant> {
         self.streams.paused_at()
-    }
-
-    fn nack_at(&self) -> Option<Instant> {
-        // Paused streams stop counting as NACK-enabled once their pending retries finish,
-        // so an idle session doesn't wake every NACK_MIN_INTERVAL for as long as it lives.
-        if !self.streams.any_nack_enabled() {
-            return None;
-        }
-
-        Some(self.last_nack + NACK_MIN_INTERVAL)
     }
 
     fn twcc_at(&self) -> Option<Instant> {

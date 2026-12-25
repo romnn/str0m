@@ -1202,6 +1202,10 @@ pub struct TwccRecvReport {
     apply_report_counter: u64,
 }
 
+/// The most packets that wait for feedback. A report names a packet by the low 16 bits of its
+/// number, which are extended to the closest number to the last packet sent.
+const MAX_SEND_RECORDS: usize = 1 << 15;
+
 impl TwccSendRegister {
     pub fn new(keep: Duration) -> Self {
         TwccSendRegister {
@@ -1225,7 +1229,8 @@ impl TwccSendRegister {
             recv_report: None,
         });
         while let Some(oldest) = self.queue.front() {
-            if now.saturating_duration_since(oldest.local_send_time) <= self.keep {
+            let age = now.saturating_duration_since(oldest.local_send_time);
+            if age <= self.keep && self.queue.len() <= MAX_SEND_RECORDS {
                 break;
             }
             self.queue.pop_front();
@@ -1656,24 +1661,17 @@ mod test {
             reg.register_seq(TwccPacketId::new(u64::from(seq)), now, 1200);
         }
 
-        assert_eq!(
-            reg.apply_report(report_of_first(4), now).unwrap().count(),
-            4
-        );
+        assert_eq!(reg.apply_report(received(0, 4), now).unwrap().count(), 4);
     }
 
-    /// A report that the first `count` packets arrived.
-    fn report_of_first(count: u16) -> Twcc {
-        Twcc {
-            sender_ssrc: 1.into(),
-            ssrc: 2.into(),
-            base_seq: 0,
-            status_count: count,
-            reference_time: 0,
-            feedback_count: 0,
-            chunks: vec![Run(ReceivedSmallDelta, count)].into(),
-            delta: vec![Small(4); usize::from(count)].into(),
+    #[test]
+    fn packets_sent_at_one_instant_do_not_pile_up() {
+        let now = Instant::now();
+        let mut reg = TwccSendRegister::new(Duration::from_secs(3));
+        for seq in 0..40_000 {
+            reg.register_seq(TwccPacketId::new(seq), now, 0);
         }
+        assert_eq!(reg.queue.len(), MAX_SEND_RECORDS);
     }
 
     #[test]
@@ -2214,7 +2212,7 @@ mod test {
 
     #[test]
     fn test_send_register_apply_report_for_old_seq_numbers() {
-        let mut reg = TwccSendRegister::new(Duration::from_secs(3));
+        let mut reg = TwccSendRegister::new(Duration::from_micros(360));
         let mut now = Instant::now();
 
         for i in 0..50 {
@@ -2265,12 +2263,7 @@ mod test {
         );
         let iter = iter.unwrap();
 
-        for record in iter {
-            assert!(
-                record.recv_report.is_some(),
-                "Report should have recorded recv_report"
-            );
-        }
+        assert_eq!(iter.map(|r| *r.seq()).collect::<Vec<_>>(), [25, 26, 27]);
     }
 
     #[test]

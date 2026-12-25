@@ -9,7 +9,7 @@
   * Reject OpenSSL DTLS writes after a failed handshake instead of queueing them
   * Keep requesting a missing packet until 1024 newer ones arrived instead of 100
   * Match TWCC feedback to packets sent in the last 3 s instead of the last 1000
-  * Request a missing packet for the first time within 5 ms instead of 33 ms
+  * Request a missing packet 5 ms after its gap appears, and wake for NACK only then
 
 # 0.26.0
 

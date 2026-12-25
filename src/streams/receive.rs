@@ -812,25 +812,14 @@ impl StreamRx {
         received.checked_add(rtt.saturating_mul(3))
     }
 
-    /// Whether this stream should keep its NACK timer active.
-    ///
-    /// Paused streams finish pending retries before disabling NACK reports.
-    pub(crate) fn nack_enabled(&self) -> bool {
+    /// When the next NACK is due. None while no packet is missing.
+    pub(crate) fn nack_at(&self) -> Option<Instant> {
         // Deliberately don't look at RTX is_some() here, since when using dynamic SSRC, we might need
         // to send NACK before discovering the remote RTX.
         if self.suppress_nack {
-            return false;
+            return None;
         }
-
-        if !self.paused {
-            return true;
-        }
-
-        let Some(register) = &self.register else {
-            return false;
-        };
-
-        register.has_pending_nacks()
+        self.register.as_ref()?.nack_at()
     }
 
     pub(crate) fn maybe_create_nack(
@@ -839,7 +828,7 @@ impl StreamRx {
         sender_ssrc: Ssrc,
         feedback: &mut VecDeque<Rtcp>,
     ) -> Option<()> {
-        if !self.nack_enabled() {
+        if self.suppress_nack {
             return None;
         }
 
@@ -1203,7 +1192,7 @@ mod tests {
 
         let mut feedback = VecDeque::new();
         for _ in 0..5 {
-            assert!(stream.nack_enabled());
+            assert!(stream.nack_at().is_some());
             assert!(
                 stream
                     .maybe_create_nack(now, 1.into(), &mut feedback)
@@ -1221,7 +1210,7 @@ mod tests {
             matches!(rtcp, Rtcp::Nack(nack) if nack.reports.len() == 1 && nack.reports[0].pid == 11)
         }));
 
-        assert!(!stream.nack_enabled());
+        assert_eq!(stream.nack_at(), None);
         assert!(
             stream
                 .maybe_create_nack(now, 1.into(), &mut feedback)

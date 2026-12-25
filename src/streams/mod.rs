@@ -430,7 +430,6 @@ impl Streams {
         &mut self,
         now: Instant,
         sender_ssrc: Ssrc,
-        do_nack: bool,
         medias: &[Media],
         config: StreamTimeoutConfig<'_>,
         feedback: &mut VecDeque<Rtcp>,
@@ -453,9 +452,7 @@ impl Streams {
                 stream.create_rr_and_update(now, sender_ssrc, feedback);
             }
 
-            if do_nack {
-                stream.maybe_create_nack(now, sender_ssrc, feedback);
-            }
+            stream.maybe_create_nack(now, sender_ssrc, feedback);
 
             stream.handle_timeout(now);
         }
@@ -758,11 +755,9 @@ impl Streams {
             .find(|s| s.ssrc() == ssrc || s.rtx() == Some(ssrc))
     }
 
-    /// Whether any receive stream currently needs NACK reports (see [`StreamRx::nack_enabled`]).
-    ///
-    /// Not cached: the answer changes with pause state and pending NACK retries.
-    pub(crate) fn any_nack_enabled(&self) -> bool {
-        self.streams_rx.values().any(|s| s.nack_enabled())
+    /// When the first receive stream has a NACK due.
+    pub(crate) fn nack_at(&self) -> Option<Instant> {
+        self.streams_rx.values().filter_map(StreamRx::nack_at).min()
     }
 
     fn rx_lookup_at(&self) -> Instant {
