@@ -82,10 +82,14 @@ impl FromStr for TcpType {
     }
 }
 
-impl FromStr for Protocol {
-    type Err = ();
+#[expect(
+    clippy::try_from_instead_of_from_str,
+    reason = "candidates take an `impl TryInto<Protocol>`, such as \"udp\""
+)]
+impl TryFrom<&str> for Protocol {
+    type Error = ();
 
-    fn from_str(proto: &str) -> Result<Self, Self::Err> {
+    fn try_from(proto: &str) -> Result<Self, Self::Error> {
         let proto = proto.to_lowercase();
         match proto.as_str() {
             "udp" => Ok(Protocol::Udp),

@@ -16,6 +16,10 @@ const MAX_NACKS: u8 = 5;
 pub(super) const DEFAULT_RTT: Duration = Duration::from_millis(100);
 const NACK_RETRY_MARGIN: Duration = Duration::from_millis(5);
 
+/// The shortest time between two requests for a packet. On a fast network, retries that only
+/// wait for the RTT would all be lost in one short outage, such as a moment without Wi-Fi.
+const NACK_RETRY_MIN_INTERVAL: Duration = Duration::from_millis(33);
+
 /// Circular buffer size
 const BUFFER_SIZE: u64 = MAX_MISORDER + 1;
 
@@ -209,13 +213,17 @@ impl NackRegister {
     /// Create NACK reports for packets whose requests are due.
     ///
     /// First requests are immediately eligible. Retries wait one receive-stream RTT plus
-    /// 5 ms, using 100 ms until RTT is known. Only included packets consume an attempt.
+    /// 5 ms, using 100 ms until RTT is known, and at least 33 ms. Only included packets
+    /// consume an attempt.
     pub fn nack_reports(
         &mut self,
         now: Instant,
         rtt: Option<Duration>,
     ) -> Option<impl Iterator<Item = Nack>> {
-        let retry_interval = rtt.unwrap_or(DEFAULT_RTT).saturating_add(NACK_RETRY_MARGIN);
+        let retry_interval = rtt
+            .unwrap_or(DEFAULT_RTT)
+            .saturating_add(NACK_RETRY_MARGIN)
+            .max(NACK_RETRY_MIN_INTERVAL);
         let Range { start, end } = self.active.clone()?;
         let start =
             (*start..=*end).find(|s| self.packet((*s).into()).is_nack_due(now, retry_interval))?;
@@ -311,7 +319,7 @@ mod test {
                 assert_eq!(reg.recovery_deadline(10.into()..12.into(), base, rtt), None);
                 assert_eq!(nack_entries(&mut reg, now, rtt).len(), 1);
                 if attempt < 4 {
-                    now += measured + Duration::from_millis(5);
+                    now += (measured + Duration::from_millis(5)).max(Duration::from_millis(33));
                 }
             }
             let deadline = Some(now + measured * 3);
@@ -375,8 +383,9 @@ mod test {
     fn nack_retry_deadlines_and_limit() {
         for (rtt, interval_ms) in [
             (None, 105),
-            (Some(Duration::ZERO), 5),
-            (Some(Duration::from_millis(20)), 25),
+            (Some(Duration::ZERO), 33),
+            (Some(Duration::from_millis(20)), 33),
+            (Some(Duration::from_millis(40)), 45),
             (Some(Duration::from_millis(250)), 255),
         ] {
             let mut reg = NackRegister::new(None);

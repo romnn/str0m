@@ -1168,7 +1168,7 @@ mod tests {
 
     #[test]
     fn nack_retries_use_receive_stream_rtt() {
-        for rtt in [Duration::from_millis(20), Duration::from_millis(250)] {
+        for rtt in [Duration::from_millis(40), Duration::from_millis(250)] {
             let mut stream = stream_with(&[(10, 0), (12, 1920)]);
             stream.stats.rtt = Some(rtt);
             let now = Instant::now();

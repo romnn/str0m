@@ -44,8 +44,7 @@ use crate::{Reason, net};
 use crate::{RtcConfig, RtcError};
 
 /// Minimum interval between NACK polls. A missing packet waits up to this long for its first
-/// request, which delays its frame. Per-packet retries also wait for RTT, so a short interval
-/// does not repeat requests in very bad network conditions.
+/// request, which delays its frame. The NACK register spaces the retries.
 const NACK_MIN_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Delay between reports of TWCC. This is deliberately very low.

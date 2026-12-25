@@ -51,7 +51,7 @@ fn nack_receive_retransmits_without_another_timeout() -> Result<(), RtcError> {
     let deadline = l.duration() + Duration::from_millis(50);
     while !r.events.iter().any(|(_, event)| {
         matches!(event.as_raw_packet(), Some(RawPacket::RtcpTx(Rtcp::Nack(n)))
-            if n.reports.iter().any(|entry| entry.pid == 47_020))
+            if n.reports.iter().any(|entry| entry.into_iter(47_020.into()).any(|seq| *seq == 47_020)))
     }) {
         assert!(
             l.duration() < deadline,
@@ -375,9 +375,11 @@ pub fn nack_delay() -> Result<(), RtcError> {
 
     assert!(first_nack_tx < &Duration::from_millis(100));
     assert_eq!(nacks_tx.len(), 5);
+    // Retries are 105 ms apart. `progress` moves in steps of 5 ms, and can record a request
+    // one step after it was made.
     assert!(nacks_tx.windows(2).all(|pair| {
         let spacing = pair[1] - pair[0];
-        spacing >= Duration::from_millis(105) && spacing <= Duration::from_millis(138)
+        spacing >= Duration::from_millis(100) && spacing <= Duration::from_millis(115)
     }));
 
     let nacks_rx = l
