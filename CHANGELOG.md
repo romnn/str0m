@@ -9,8 +9,7 @@
   * Reject OpenSSL DTLS writes after a failed handshake instead of queueing them
   * Keep requesting a missing packet until 1024 newer ones arrived instead of 100
   * Match TWCC feedback to packets sent in the last 3 s instead of the last 1000
-  * Request a missing packet within 5 ms instead of 33 ms
-  * Parse `Protocol` through `FromStr` instead of `TryFrom<&str>` (breaking)
+  * Request a missing packet for the first time within 5 ms instead of 33 ms
 
 # 0.26.0
 
