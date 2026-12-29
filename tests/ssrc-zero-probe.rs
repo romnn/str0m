@@ -110,9 +110,11 @@ fn idle_capacity_collapse_and_recovery() -> Result<(), RtcError> {
     let (mut l, mut r) = peers(true);
     l.direct_api().declare_media("aud".into(), MediaKind::Audio);
     r.direct_api().declare_media("aud".into(), MediaKind::Audio);
+    // A 1 KiB queue cannot deliver enough packets to measure the collapse.
+    // Recover above the starting rate so even an unchanged estimate must rise.
     r.set_netem(
         netem::NetemConfig::new()
-            .link(Bitrate::mbps(2), netem::DataSize::kbytes(10))
+            .link(Bitrate::mbps(1), netem::DataSize::kbytes(10))
             .seed(42),
     );
     run(&mut l, &mut r, Duration::from_secs(3))?;
@@ -129,6 +131,7 @@ fn idle_capacity_collapse_and_recovery() -> Result<(), RtcError> {
         "capacity collapse must not cause continuous probing"
     );
     l.events.clear();
+    r.events.clear();
     r.set_netem(
         netem::NetemConfig::new()
             .link(Bitrate::mbps(2), netem::DataSize::kbytes(10))
@@ -136,6 +139,10 @@ fn idle_capacity_collapse_and_recovery() -> Result<(), RtcError> {
     );
     run(&mut l, &mut r, Duration::from_secs(20))?;
     assert_feedback_and_no_media(&l, &r);
+    assert!(l.events.iter().any(|(_, event)| matches!(event,
+        Event::EgressBitrateEstimate(BweKind::Twcc { estimate, can_probe: true })
+            if *estimate > Bitrate::mbps(1)
+    )));
     Ok(())
 }
 

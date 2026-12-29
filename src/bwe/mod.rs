@@ -195,18 +195,24 @@ impl SendSideBandwidthEstimator {
         }
         let _ = self.started_at.get_or_insert(now);
 
-        // Feed records to probe estimator for analysis and process any new probe results
-        let mut latest_probe_result = None;
-        for (config, bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
-            latest_probe_result = Some(bitrate);
+        // Loss can still limit the sending rate during recovery.
+        let previous_estimate = self.last_estimate();
 
-            // Update link capacity estimator for every successful ALR probe, not just the latest.
-            // The estimator internally takes the max of all probe results, building up knowledge
-            // of proven link capacity. This differs from the delay controller, which only receives
-            // the latest probe result (matching WebRTC's FetchAndResetLastEstimatedBitrate behavior).
+        // Track every ALR measurement, but only apply the latest probe to the delay controller.
+        let mut probe_result = None;
+        for (config, mut bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
             if config.is_alr_probe() {
                 self.link_capacity_estimator.update_from_probe(bitrate, now);
             }
+
+            // Jitter can stretch one periodic probe, but repeated slow probes reveal a slower link.
+            if config.is_periodic()
+                && let Some(previous) = previous_estimate
+                && bitrate < previous
+            {
+                bitrate = previous * 0.75 + bitrate * 0.25;
+            }
+            probe_result = Some(bitrate);
         }
 
         let mut acked_packets = vec![];
@@ -232,11 +238,6 @@ impl SendSideBandwidthEstimator {
 
         let acked_bitrate = self.acked_bitrate_estimator.current_estimate();
 
-        // Use the latest probe result from this update, if any
-        let probe_result = latest_probe_result;
-
-        let is_probe_result = probe_result.is_some();
-
         // Update delay controller with the latest probe result
         let maybe_estimate =
             self.delay_controller
@@ -260,7 +261,7 @@ impl SendSideBandwidthEstimator {
         }
 
         // When probe succeeds, set bandwidth directly
-        if is_probe_result {
+        if probe_result.is_some() {
             self.loss_controller.set_bandwidth_estimate(delay_estimate);
         }
 

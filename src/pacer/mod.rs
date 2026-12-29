@@ -47,10 +47,10 @@ impl PacerImpl {
         }
     }
 
-    pub fn check_probe_complete(&mut self, now: Instant) -> Option<TwccClusterId> {
+    pub fn take_completed_probe(&mut self) -> Option<TwccClusterId> {
         match self {
             PacerImpl::Null(_) => None,
-            PacerImpl::LeakyBucket(v) => v.check_probe_complete(now),
+            PacerImpl::LeakyBucket(v) => v.take_completed_probe(),
         }
     }
 }

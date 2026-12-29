@@ -8,6 +8,7 @@ use crate::Reason;
 use crate::bwe_::ProbeClusterConfig;
 use crate::bwe_::ProbeClusterState;
 use crate::bwe_::{log_pacer_media_debt, log_pacer_padding_debt};
+use crate::media::MID_PROBE;
 use crate::pacer::PacerReason;
 use crate::rtp_::{Bitrate, DataSize, MidRid, TwccClusterId};
 use crate::util::Soonest;
@@ -46,10 +47,7 @@ pub struct LeakyBucketPacer {
     next_poll_queue: Option<MidRid>,
     /// Queue of probe clusters waiting to be executed
     probe_queue: VecDeque<ProbeClusterState>,
-    /// Last completed probe cluster (to be consumed by check_probe_complete)
     completed_probe: Option<TwccClusterId>,
-    /// Gates poll_queue() until handle_timeout() is called after packet emission.
-    needs_timeout_before_next_poll: bool,
 }
 
 impl Pacer for LeakyBucketPacer {
@@ -81,9 +79,6 @@ impl Pacer for LeakyBucketPacer {
         now: Instant,
         iter: impl Iterator<Item = QueueState>,
     ) -> Option<PaddingRequest> {
-        // Clear the gate when time advances
-        self.needs_timeout_before_next_poll = false;
-
         // Clear the poll time - it will be recalculated below if needed.
         // This is important because if we return early (e.g., next_poll_queue is already set),
         // we don't want the old Immediate timeout to keep firing.
@@ -123,15 +118,8 @@ impl Pacer for LeakyBucketPacer {
     }
 
     fn poll_queue(&mut self) -> Option<(MidRid, Option<TwccClusterId>)> {
-        // GATE: Block if we need timeout first
-        if self.needs_timeout_before_next_poll {
-            return None;
-        }
-
         let next = self.next_poll_queue.take()?;
 
-        // Mark that we need timeout before next poll
-        self.needs_timeout_before_next_poll = true;
         self.request_immediate_timeout();
 
         // Capture the cluster ID at poll time, before register_send() might clear it
@@ -140,7 +128,7 @@ impl Pacer for LeakyBucketPacer {
         Some((next, cluster_id))
     }
 
-    fn register_send(&mut self, now: Instant, packet_size: DataSize, _from: MidRid) {
+    fn register_send(&mut self, now: Instant, packet_size: DataSize, from: MidRid) {
         self.last_emitted = Some(now);
 
         self.media_debt += packet_size;
@@ -154,11 +142,13 @@ impl Pacer for LeakyBucketPacer {
         // This ensures probe timing advances correctly even when sending media packets
         if let Some(probe) = self.probe_queue.front_mut() {
             probe.record_packet(now, packet_size);
-        }
-
-        // Check if probe is complete and store it for later retrieval
-        if let Some(cluster_id) = self.check_probe_complete_internal(now) {
-            self.completed_probe = Some(cluster_id);
+            if probe.is_complete() {
+                self.completed_probe = Some(probe.config().cluster());
+                self.probe_queue.pop_front();
+            } else if from.mid() == MID_PROBE && probe.config().is_single_burst() {
+                // Drain the burst in poll_output without a timer between packets.
+                self.next_poll_queue = Some(from);
+            }
         }
     }
 }
@@ -181,7 +171,6 @@ impl LeakyBucketPacer {
             next_poll_queue: None,
             probe_queue: VecDeque::new(),
             completed_probe: None,
-            needs_timeout_before_next_poll: true,
         }
     }
 
@@ -200,28 +189,8 @@ impl LeakyBucketPacer {
         self.probe_queue.front().map(|p| p.config().cluster())
     }
 
-    /// Check if the active probe is complete and should be finished.
-    pub(crate) fn check_probe_complete(&mut self, now: Instant) -> Option<TwccClusterId> {
-        // Check if we have a completed probe from a previous call
-        if let Some(cluster_id) = self.completed_probe.take() {
-            return Some(cluster_id);
-        }
-
-        // Otherwise check if the active probe just completed
-        self.check_probe_complete_internal(now)
-    }
-
-    /// Internal method to check if probe is complete (doesn't consume completed_probe)
-    fn check_probe_complete_internal(&mut self, now: Instant) -> Option<TwccClusterId> {
-        let probe = self.probe_queue.front()?;
-
-        if probe.is_complete(now) {
-            let cluster_id = probe.config().cluster();
-            self.probe_queue.pop_front();
-            return Some(cluster_id);
-        }
-
-        None
+    pub(crate) fn take_completed_probe(&mut self) -> Option<TwccClusterId> {
+        self.completed_probe.take()
     }
 
     fn update_handle_time_and_get_elapsed(&mut self, now: Instant) -> Duration {
@@ -409,12 +378,14 @@ impl LeakyBucketPacer {
             return None;
         }
 
-        // We must have a queue that supports padding.
-        let maybe_queue = self
-            .queue_states
-            .iter()
-            .filter(|q| q.use_for_padding)
-            .max_by_key(|q| q.snapshot.last_emitted);
+        // A periodic burst needs fixed-size padding so the packet count and wire size are bounded.
+        let mut queues = self.queue_states.iter();
+        let maybe_queue = match self.probe_queue.front() {
+            Some(p) if p.config().is_single_burst() => queues.find(|q| q.midrid.mid() == MID_PROBE),
+            _ => queues
+                .filter(|q| q.use_for_padding)
+                .max_by_key(|q| q.snapshot.last_emitted),
+        };
 
         if maybe_queue.is_none() {
             // No padding queue, no probes.
@@ -487,6 +458,48 @@ mod test {
     use crate::rtp_::{DataSize, Mid, RtpHeader};
     use queue::{PacketKind, Queue, QueuedPacket};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn periodic_probe_leaves_room_for_video_without_another_timer() {
+        use crate::bwe_::ProbeKind;
+        use crate::rtp_::MAX_BLANK_PADDING_PAYLOAD_SIZE;
+
+        let now = Instant::now();
+        let payload = MAX_BLANK_PADDING_PAYLOAD_SIZE;
+        for mbps in [5, 10, 30, 100, 1000] {
+            let estimate = Bitrate::mbps(mbps);
+            let mut pacer = LeakyBucketPacer::new(estimate);
+            let mut queue = QueueState {
+                midrid: MidRid(MID_PROBE, None),
+                unpaced: false,
+                use_for_padding: true,
+                snapshot: QueueSnapshot {
+                    created_at: now,
+                    ..Default::default()
+                },
+            };
+            let config = ProbeClusterConfig::new(1.into(), estimate * 2.0, ProbeKind::PeriodicAlr);
+            pacer.start_probe(config);
+            let request = pacer.handle_timeout(now, [queue].into_iter()).unwrap();
+            let packets = request.padding.div_ceil(payload);
+            // Allow 88 bytes of headers per packet and one full video packet.
+            assert!(request.padding + packets * 88 + 1500 <= 64 * 1024);
+            assert!(config.target_bytes() <= estimate * Duration::from_millis(4));
+            for offset in (0..request.padding).step_by(payload) {
+                let (mid, id) = pacer.poll_queue().expect("burst stalled");
+                assert_eq!(id, Some(config.cluster()));
+                pacer.register_send(now, payload.min(request.padding - offset).into(), mid);
+            }
+            assert!(pacer.poll_queue().is_none());
+            assert_eq!(pacer.take_completed_probe(), Some(config.cluster()));
+
+            queue.midrid = MidRid("video".into(), None);
+            queue.snapshot.packet_count = 1;
+            queue.snapshot.priority = QueuePriority::Media;
+            pacer.handle_timeout(now, [queue].into_iter());
+            assert_eq!(pacer.poll_queue(), Some((queue.midrid, None)));
+        }
+    }
 
     #[test]
     fn probe_deadline_without_media_or_regular_padding() {

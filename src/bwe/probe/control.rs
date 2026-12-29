@@ -249,7 +249,7 @@ impl ProbeControl {
             || self.maybe_exponential(now, desired, estimate)
             || self.maybe_allocation(now, desired, prev_desired, estimate)
             || self.maybe_large_drop(now, desired, estimate)
-            || self.maybe_periodic_alr(now, desired)
+            || self.maybe_periodic_alr(now, desired, estimate)
             || self.maybe_stagnant(now, desired, estimate);
 
         self.update_estimate_change(now, estimate);
@@ -329,7 +329,12 @@ impl ProbeControl {
             return false;
         }
 
-        self.queue_probe(target, ProbeKind::Exponential, desired, now);
+        // Keep the whole series small while the sender is quiet.
+        let kind = match last.kind {
+            ProbeKind::PeriodicAlr if self.in_alr() => ProbeKind::PeriodicAlr,
+            _ => ProbeKind::Exponential,
+        };
+        self.queue_probe(target, kind, desired, now);
 
         true
     }
@@ -379,7 +384,7 @@ impl ProbeControl {
         true
     }
 
-    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate) -> bool {
+    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
         // Don't interfere with initial probing phase.
         if self.is_during_initial(now) {
             return false;
@@ -395,10 +400,9 @@ impl ProbeControl {
             return false;
         }
 
-        // Periodic ALR probe at 2× desired (capped by queue_probe to 2× desired anyway).
-        // Using desired rather than estimate allows discovering higher capacity when
-        // the app wants more bandwidth than currently estimated.
-        let target = desired * self.config.further_exponential_probe_scale;
+        // A quiet sender can request far more than the link can carry.
+        // Successful probes trigger faster ones without waiting another five seconds.
+        let target = estimate * self.config.further_exponential_probe_scale;
         self.queue_probe(target, ProbeKind::PeriodicAlr, desired, now);
         true
     }
@@ -1081,12 +1085,9 @@ mod test {
         assert!(pc.handle_timeout(now + Duration::from_secs(2)).is_none());
 
         // Wait 5 seconds for periodic probe (2s to complete initial + 5s = 7s)
-        let probe = pc.handle_timeout(now + Duration::from_secs(7));
-        assert!(
-            probe.is_some(),
-            "Should trigger periodic ALR probe after 5 seconds in ALR"
-        );
-        assert!(probe.unwrap().is_alr_probe());
+        let probe = pc.handle_timeout(now + Duration::from_secs(7)).unwrap();
+        assert!(probe.is_alr_probe());
+        assert_eq!(probe.target_bitrate(), Bitrate::mbps(2));
     }
 
     #[test]

@@ -1183,6 +1183,39 @@ mod test {
     }
 
     #[test]
+    fn slower_periodic_probe_lowers_the_rate_during_loss_recovery() {
+        use super::super::{ProbeClusterConfig, ProbeKind, SendSideBandwidthEstimator};
+        use crate::rtp_::{TwccPacketId, TwccSendRecord};
+
+        let start = Instant::now();
+        let sent = start + Duration::from_secs(5);
+        let feedback = sent + Duration::from_millis(20);
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(5));
+        bwe.started_at = Some(start);
+        bwe.loss_controller
+            .set_state(LossControllerState::Increasing);
+        bwe.loss_controller.set_bandwidth_estimate(Bitrate::mbps(3));
+        assert_eq!(bwe.last_estimate(), Some(Bitrate::mbps(3)));
+
+        // The burst drains at 2 Mbit/s, below both controllers' estimates.
+        let probe = ProbeClusterConfig::new(1.into(), Bitrate::mbps(6), ProbeKind::PeriodicAlr);
+        assert!(bwe.start_probe(probe, sent));
+        let records = [1, 2, 3, 4, 5, 6].map(|seq| {
+            let id = TwccPacketId::with_cluster(seq, probe.cluster());
+            let received = sent + Duration::from_millis(seq);
+            TwccSendRecord::test_new(id, sent, 250, feedback, Some(received))
+        });
+        bwe.update(records.iter(), feedback);
+
+        // The estimate should fall partway from the loss-limited rate toward the probe rate.
+        let estimate = bwe.last_estimate().unwrap();
+        assert!(
+            estimate > Bitrate::mbps(2) && estimate < Bitrate::mbps(3),
+            "{estimate}"
+        );
+    }
+
+    #[test]
     fn sustained_loss_does_not_drive_estimate_below_lower_bound() {
         // Without a lower bound, each update under heavy loss can pick the 0.95x candidate and
         // the estimate decays geometrically: ~0.07 bps after 500 observations, ~1e-15 bps

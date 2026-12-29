@@ -366,8 +366,7 @@ impl Session {
             }
         }
 
-        // Check if active probe just completed
-        if let Some(cluster_id) = self.pacer.check_probe_complete(now) {
+        if let Some(cluster_id) = self.pacer.take_completed_probe() {
             bwe.end_probe(now, cluster_id);
             self.streams.set_probe_media(None);
         }

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netem::{DataSize, NetemConfig};
-use str0m::RtcError;
 use str0m::bwe::Bitrate;
+use str0m::{Event, RtcError};
 
 use crate::common::{BweTestContext, Step, connect_with_bwe, init_crypto_default, init_log};
 
@@ -60,6 +60,88 @@ fn bwe_allocation_probe_on_desired_increase_outside_alr() -> Result<(), RtcError
     let (mut l, mut r) = connect_with_bwe(Bitrate::mbps(2), Bitrate::mbps(3));
     let mut ctx = BweTestContext::new(&mut l, &mut r);
     ctx.run_plan(&mut l, &mut r, &plan)?;
+    Ok(())
+}
+
+fn link(rate_mbps: u64) -> NetemConfig {
+    NetemConfig::new()
+        .latency(Duration::from_millis(5))
+        .link(Bitrate::mbps(rate_mbps), DataSize::kbytes(64))
+}
+
+#[test]
+fn periodic_probes_do_not_flood_a_slow_link() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+
+    let (mut l, mut r) = connect_with_bwe(Bitrate::mbps(1), Bitrate::mbps(150));
+    let mut ctx = BweTestContext::new(&mut l, &mut r);
+    ctx.set_media_send_rate(Bitrate::kbps(100));
+    r.set_netem(link(10));
+
+    let slow = ctx
+        .run_for_duration(&mut l, &mut r, Duration::from_secs(8))?
+        .unwrap();
+    assert!(
+        (Bitrate::mbps(6)..=Bitrate::mbps(12)).contains(&slow),
+        "{slow}"
+    );
+
+    // Restore capacity before the second periodic probe without changing demand.
+    r.set_netem(link(100));
+    let fast = ctx
+        .run_for_duration(&mut l, &mut r, Duration::from_secs(6))?
+        .unwrap();
+    assert!(
+        fast >= Bitrate::mbps(60),
+        "estimate only recovered to {fast}"
+    );
+    let mut periodic = 0;
+    for (_, event) in &l.events {
+        if let Event::Probe(probe) = event
+            && probe.is_alr_probe()
+        {
+            assert!(probe.target_bytes() <= DataSize::kbytes(32), "{probe:?}");
+            periodic += 1;
+        }
+    }
+    assert!(periodic >= 2, "expected repeated periodic probes");
+    Ok(())
+}
+
+#[test]
+fn periodic_probes_track_a_lossless_slowdown_while_video_is_idle() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+
+    let (mut l, mut r) = connect_with_bwe(Bitrate::mbps(1), Bitrate::mbps(10));
+    let mut ctx = BweTestContext::new(&mut l, &mut r);
+    ctx.set_media_send_rate(Bitrate::kbps(100));
+    r.set_netem(link(10));
+    let before = ctx
+        .run_for_duration(&mut l, &mut r, Duration::from_secs(8))?
+        .unwrap();
+    assert!(before >= Bitrate::mbps(7), "{before}");
+
+    ctx.set_media_send_rate(Bitrate::ZERO);
+    // The entire probe fits in the queue, so no packet loss signals the slowdown.
+    r.set_netem(link(5));
+    let first = ctx
+        .run_for_duration(&mut l, &mut r, Duration::from_secs(5))?
+        .unwrap();
+    assert!(
+        first > before * 0.75 && first < before,
+        "{before} to {first}"
+    );
+
+    // The sender must learn the lower rate before it has another frame to send.
+    let idle = ctx
+        .run_for_duration(&mut l, &mut r, Duration::from_secs(30))?
+        .unwrap();
+    assert!(
+        (Bitrate::mbps(3)..=Bitrate::mbps(6)).contains(&idle),
+        "{idle}"
+    );
     Ok(())
 }
 

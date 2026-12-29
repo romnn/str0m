@@ -345,8 +345,8 @@ impl ProbeEstimatorState {
         };
         let recv_interval = last_recv.saturating_duration_since(first_recv);
 
-        // Intervals must be positive and within bounds.
-        if send_interval.is_zero() {
+        let burst = self.config.is_single_burst() && send_interval.is_zero();
+        if send_interval.is_zero() && !burst {
             return ProbeResult::SendIntervalInvalid {
                 interval: send_interval,
             };
@@ -356,7 +356,7 @@ impl ProbeEstimatorState {
                 interval: send_interval,
             };
         }
-        if recv_interval.is_zero() || recv_interval > MAX_PROBE_INTERVAL {
+        if (recv_interval.is_zero() && !burst) || recv_interval > MAX_PROBE_INTERVAL {
             return ProbeResult::RecvIntervalInvalid {
                 interval: recv_interval,
             };
@@ -369,6 +369,15 @@ impl ProbeEstimatorState {
         let recv_size = self.total_bytes.saturating_sub(self.size_first_receive);
         if send_size <= DataSize::ZERO || recv_size <= DataSize::ZERO {
             return ProbeResult::InvalidDataSize;
+        }
+
+        // A single burst has no send interval, so measure how fast it drained at the receiver.
+        // TWCC cannot distinguish arrivals within one 250 µs tick.
+        if burst {
+            let rate = recv_size / recv_interval.max(Duration::from_micros(250));
+            return ProbeResult::Estimate(
+                (rate * TARGET_UTILIZATION_FRACTION).min(self.config.target_bitrate()),
+            );
         }
 
         let recv_rate = recv_size / recv_interval;

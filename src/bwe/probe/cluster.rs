@@ -6,10 +6,10 @@
 use std::cmp;
 use std::time::{Duration, Instant};
 
-use crate::rtp_::{Bitrate, DataSize, TwccClusterId};
+use crate::rtp_::{Bitrate, DataSize, MAX_BLANK_PADDING_PAYLOAD_SIZE, TwccClusterId};
 use crate::util::{already_happened, not_happening};
 
-const MAX_PADDING_PACKET_SIZE: DataSize = DataSize::bytes(240);
+const MAX_PADDING_PACKET_SIZE: DataSize = DataSize::bytes(MAX_BLANK_PADDING_PAYLOAD_SIZE as i64);
 
 /// Configuration for a probe cluster (the plan).
 ///
@@ -122,9 +122,24 @@ impl ProbeClusterConfig {
         self.min_probe_delta
     }
 
-    /// Calculate the target bytes for this probe.
-    /// This is how much data we expect to send at target_bitrate for target_duration.
+    pub(crate) fn is_periodic(&self) -> bool {
+        self.kind == ProbeKind::PeriodicAlr
+    }
+
+    pub(crate) fn is_single_burst(&self) -> bool {
+        // At low rates the minimum packet count needs several paced bursts.
+        self.is_periodic()
+            && self.target_bitrate * self.min_probe_delta
+                >= MAX_PADDING_PACKET_SIZE * self.min_packet_count as u64
+    }
+
+    /// Payload needed to complete the probe, subject to the minimum packet count.
     pub fn target_bytes(&self) -> DataSize {
+        if self.is_single_burst() {
+            // One burst at twice the estimate costs about 4 ms on the link.
+            // Leave room for headers and the next frame even on fast links.
+            return (self.target_bitrate * self.min_probe_delta).min(DataSize::kbytes(32));
+        }
         self.target_bitrate * self.target_duration
     }
 }
@@ -148,10 +163,6 @@ pub struct ProbeClusterState {
     /// None = probe hasn't started yet (still queued)
     started_at: Option<Instant>,
 
-    /// When the last packet was sent
-    /// Used to calculate actual send duration (first to last packet)
-    last_packet_at: Option<Instant>,
-
     /// When we last created a padding request
     /// Used to prevent creating multiple padding packets for the same instant
     last_padding_at: Instant,
@@ -165,7 +176,6 @@ impl ProbeClusterState {
             bytes_sent: DataSize::ZERO,
             packets_sent: 0,
             started_at: None,
-            last_packet_at: None,
             last_padding_at: already_happened(),
         }
     }
@@ -197,27 +207,10 @@ impl ProbeClusterState {
         probe_time.max(min_burst_time)
     }
 
-    /// Check if the probe cluster is complete.
-    ///
-    /// A probe is complete when BOTH conditions are met (matching WebRTC):
-    /// 1. Sent bytes >= target_bytes (target_bitrate * target_duration)
-    /// 2. Sent packets >= min_packet_count
-    ///
-    /// Note: WebRTC does NOT check duration for completion. Duration is only used
-    /// to calculate the target bytes threshold. This ensures probes complete even
-    /// when all packets are sent at the same instant (e.g., in tests or when the
-    /// pacer generates bursts faster than wall-clock time advances).
-    pub fn is_complete(&self, _now: Instant) -> bool {
-        if self.started_at.is_none() {
-            return false; // Not started yet
-        }
-
-        // Match WebRTC's BitrateProber::ProbeSent() logic:
-        // if (sent_bytes >= probe_cluster_min_bytes && sent_probes >= probe_cluster_min_probes)
-        let bytes_met = self.bytes_sent >= self.config.target_bytes();
-        let packets_met = self.packets_sent >= self.config.min_packet_count;
-
-        bytes_met && packets_met
+    /// A burst can meet both targets even when every packet shares a timestamp.
+    pub fn is_complete(&self) -> bool {
+        self.bytes_sent >= self.config.target_bytes()
+            && self.packets_sent >= self.config.min_packet_count
     }
 
     /// Check if it's time to send the next probe packet.
@@ -318,7 +311,6 @@ impl ProbeClusterState {
 
         self.bytes_sent += size;
         self.packets_sent += 1;
-        self.last_packet_at = Some(now);
     }
 }
 
@@ -337,101 +329,43 @@ mod test {
             assert!(size <= MAX_PADDING_PACKET_SIZE);
             state.record_packet(at, size);
         }
-        assert!(state.is_complete(state.next_probe_time()));
-    }
-
-    // Test helper to directly set state for testing
-    impl ProbeClusterState {
-        fn test_set_state(&mut self, bytes_sent: DataSize, packets_sent: usize, now: Instant) {
-            self.bytes_sent = bytes_sent;
-            self.packets_sent = packets_sent;
-            if self.started_at.is_none() {
-                self.started_at = Some(now);
-            }
-            self.last_packet_at = Some(now);
-        }
+        assert!(state.is_complete());
     }
 
     #[test]
     fn probe_cluster_not_complete_before_start() {
-        let now = Instant::now();
         let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(3), ProbeKind::Initial);
         let state = ProbeClusterState::new(config);
 
-        assert!(!state.is_complete(now));
+        assert!(!state.is_complete());
     }
 
     #[test]
-    fn probe_cluster_not_complete_after_packets_but_not_bytes() {
-        let now = Instant::now();
-        let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(3), ProbeKind::Initial);
-        // target_bytes = 3 Mbps * 15ms = 45,000 bits = 5,625 bytes
-        let mut state = ProbeClusterState::new(config);
-
-        // Send 5 packets (meets packet count) but only small packets (doesn't meet bytes)
-        // 5 * 100 = 500 bytes, which is < 5,625 bytes
-        state.test_set_state(DataSize::bytes(500), 5, now);
-
-        // Not complete: packets met but bytes not met
-        assert!(!state.is_complete(now));
-    }
-
-    #[test]
-    fn probe_cluster_not_complete_after_bytes_but_not_packets() {
-        let now = Instant::now();
-        let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(3), ProbeKind::Initial);
-        // target_bytes = 3 Mbps * 15ms = 45,000 bits = 5,625 bytes
-        let mut state = ProbeClusterState::new(config);
-
-        // Send 2 large packets (meets bytes) but not enough packets
-        // 2 * 3000 = 6000 bytes > 5,625 bytes, but only 2 packets < 5 packets
-        state.test_set_state(DataSize::bytes(6000), 2, now);
-
-        // Not complete: bytes met but packets not met
-        assert!(!state.is_complete(now));
-    }
-
-    #[test]
-    fn probe_cluster_complete_when_both_criteria_met() {
-        let now = Instant::now();
-        let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(3), ProbeKind::Initial);
-        // target_bytes = 3 Mbps * 15ms = 45,000 bits = 5,625 bytes
-        let mut state = ProbeClusterState::new(config);
-
-        // Send 5 packets of 1200 bytes each = 6000 bytes
-        // Meets both: 6000 >= 5625 bytes AND 5 >= 5 packets
-        state.test_set_state(DataSize::bytes(6000), 5, now);
-
-        // Complete: both bytes and packets met, even at same instant
-        assert!(state.is_complete(now));
-    }
-
-    #[test]
-    fn probe_cluster_complete_even_with_zero_duration() {
+    fn probe_completion_requires_both_bytes_and_packets() {
         let now = Instant::now();
         let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(3), ProbeKind::Initial);
         let mut state = ProbeClusterState::new(config);
 
-        // Send all packets at exactly the same instant (duration = 0)
-        state.test_set_state(DataSize::bytes(6000), 5, now);
+        // Five small packets fall short of the 5625 byte target.
+        for _ in 0..5 {
+            state.record_packet(now, DataSize::bytes(100));
+        }
+        assert!(!state.is_complete());
 
-        // Should still complete (this is the bug fix - no duration requirement)
-        assert!(state.is_complete(now));
-    }
-
-    #[test]
-    fn probe_cluster_tracks_bytes_and_packets() {
-        let now = Instant::now();
-        let config = ProbeClusterConfig::new(1.into(), Bitrate::mbps(3), ProbeKind::Initial);
+        // Two large packets exceed the byte target but fall short of five packets.
         let mut state = ProbeClusterState::new(config);
+        for _ in 0..2 {
+            state.record_packet(now, DataSize::bytes(3000));
+        }
+        assert!(!state.is_complete());
 
-        state.test_set_state(DataSize::bytes(1200), 1, now);
-        assert_eq!(state.bytes_sent, DataSize::bytes(1200));
-        assert_eq!(state.packets_sent, 1);
-
-        state.test_set_state(DataSize::bytes(2200), 2, now + Duration::from_millis(1));
-        assert_eq!(state.bytes_sent, DataSize::bytes(2200));
-        assert_eq!(state.packets_sent, 2);
+        // The entire burst can share a timestamp.
+        for _ in 0..3 {
+            state.record_packet(now, DataSize::bytes(100));
+        }
+        assert_eq!(state.bytes_sent, DataSize::bytes(6300));
+        assert_eq!(state.packets_sent, 5);
+        assert!(state.is_complete());
     }
 
     #[test]
