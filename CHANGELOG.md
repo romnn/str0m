@@ -11,6 +11,7 @@
   * Match TWCC feedback to packets sent in the last 3 s instead of the last 1000
   * Request a missing packet 5 ms after its gap appears, and wake for NACK only then
   * Shorten idle probes and gradually lower the sending rate when they show less capacity, even during loss recovery
+  * Expose the last received TWCC feedback time in `PeerStats`
 
 # 0.26.0
 

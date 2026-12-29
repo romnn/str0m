@@ -1062,6 +1062,9 @@ pub struct TwccSendRegister {
 
     /// Last registered Twcc number.
     last_registered: TwccSeq,
+
+    /// Time the last matching TWCC feedback report was received.
+    last_report_at: Option<Instant>,
 }
 
 impl<'a> IntoIterator for &'a TwccSendRegister {
@@ -1214,6 +1217,7 @@ impl TwccSendRegister {
             time_zero: None,
             apply_report_counter: 0,
             last_registered: 0.into(),
+            last_report_at: None,
         }
     }
 
@@ -1337,6 +1341,8 @@ impl TwccSendRegister {
             );
         }
 
+        self.last_report_at = self.last_report_at.max(Some(now));
+
         let range = first_seq_no..=last_seq_no;
 
         Some(
@@ -1395,6 +1401,11 @@ impl TwccSendRegister {
     /// Calculate the RTT for the most recently reported packet.
     pub fn rtt(&self) -> Option<Duration> {
         self.queue.iter().rev().find_map(|s| s.rtt())
+    }
+
+    /// Time the last matching TWCC feedback report was received.
+    pub fn last_report_at(&self) -> Option<Instant> {
+        self.last_report_at
     }
 }
 
@@ -2720,5 +2731,46 @@ mod test {
                 description
             );
         }
+    }
+
+    #[test]
+    fn last_report_at_tracks_matching_reports() {
+        let now = Instant::now();
+        let mut rx = TwccRecvRegister::new(100);
+        let mut tx = TwccSendRegister::new(Duration::from_secs(3));
+
+        // No reports have arrived yet.
+        assert_eq!(tx.last_report_at(), None);
+
+        // A report that matches no sent packets leaves the timestamp unset.
+        rx.update_seq(1.into(), now + Duration::from_millis(5));
+        let report_1 = rx.build_report(1000).unwrap();
+        assert!(
+            tx.apply_report(report_1.clone(), now + Duration::from_millis(10))
+                .is_none()
+        );
+        assert_eq!(tx.last_report_at(), None);
+
+        // A matching report records its arrival time.
+        tx.register_seq(TwccPacketId::new(1), now, 1000);
+        tx.register_seq(TwccPacketId::new(2), now + Duration::from_millis(20), 1000);
+        let first_at = now + Duration::from_millis(50);
+        assert!(tx.apply_report(report_1, first_at).is_some());
+        assert_eq!(tx.last_report_at(), Some(first_at));
+
+        // A later report advances the timestamp; an earlier arrival time does not rewind it.
+        let second_at = now + Duration::from_millis(150);
+        rx.update_seq(2.into(), now + Duration::from_millis(35));
+        let report_2 = rx.build_report(1000).unwrap();
+        assert!(tx.apply_report(report_2.clone(), second_at).is_some());
+        assert_eq!(tx.last_report_at(), Some(second_at));
+
+        assert!(tx.apply_report(report_2, first_at).is_some());
+        assert_eq!(tx.last_report_at(), Some(second_at));
+
+        // Evicting old send records after the history window retains the last report time.
+        tx.register_seq(TwccPacketId::new(3), now + Duration::from_secs(5), 1000);
+        assert_eq!(tx.rtt(), None);
+        assert_eq!(tx.last_report_at(), Some(second_at));
     }
 }

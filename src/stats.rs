@@ -23,6 +23,7 @@ pub(crate) struct StatsSnapshot {
     pub egress_loss_fraction: Option<f32>,
     pub ingress_loss_fraction: Option<f32>,
     pub rtt: Option<Duration>,
+    pub last_twcc_received_at: Option<Instant>,
     pub ingress: HashMap<MidRid, MediaIngressStats>,
     pub egress: HashMap<MidRid, MediaEgressStats>,
     pub bwe_tx: Option<Bitrate>,
@@ -42,6 +43,7 @@ impl StatsSnapshot {
             ingress: HashMap::new(),
             egress: HashMap::new(),
             rtt: None,
+            last_twcc_received_at: None,
             bwe_tx: None,
             selected_candidate_pair: None,
             timestamp,
@@ -81,6 +83,11 @@ pub struct PeerStats {
     pub ingress_loss_fraction: Option<f32>,
     /// The most recent RTT since the last stats event.
     pub rtt: Option<Duration>,
+    /// Timestamp when the last TWCC feedback report for sent packets was received.
+    ///
+    /// `None` until a TWCC report matching sent packets has arrived.
+    /// Retains the most recent arrival time across later stats events.
+    pub last_twcc_received_at: Option<Instant>,
     /// The selected ICE candidate pair, if any.
     pub selected_candidate_pair: Option<CandidatePairStats>,
 }
@@ -306,6 +313,7 @@ impl Stats {
             egress_loss_fraction: snapshot.egress_loss_fraction,
             ingress_loss_fraction: snapshot.ingress_loss_fraction,
             rtt: snapshot.rtt,
+            last_twcc_received_at: snapshot.last_twcc_received_at,
             selected_candidate_pair: snapshot.selected_candidate_pair.clone(),
         };
 

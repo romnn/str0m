@@ -1380,6 +1380,7 @@ impl Session {
 
         snapshot.egress_loss_fraction = self.twcc_tx_register.loss(Duration::from_secs(1), now);
         snapshot.rtt = self.twcc_tx_register.rtt();
+        snapshot.last_twcc_received_at = self.twcc_tx_register.last_report_at();
         snapshot.ingress_loss_fraction = self.twcc_rx_register.loss();
     }
 

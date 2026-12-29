@@ -201,6 +201,96 @@ pub fn peer_media_stats_do_not_drop_when_streams_are_removed() -> Result<(), Rtc
     Ok(())
 }
 
+#[test]
+pub fn peer_stats_reports_last_twcc_received_at() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+
+    let now = Instant::now();
+    let config_l = RtcConfig::new().set_stats_interval(Some(Duration::from_millis(100)));
+    let config_r = RtcConfig::new().set_stats_interval(Some(Duration::from_millis(100)));
+    let (mut l, mut r) = connect_l_r_with_rtc(config_l.build(now), config_r.build(now));
+
+    let mut change = l.sdp_api();
+    let mid = change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    let answer = r.rtc.sdp_api().accept_offer(offer)?;
+    l.rtc.sdp_api().accept_answer(pending, answer)?;
+
+    let max = l.last.max(r.last);
+    l.last = max;
+    r.last = max;
+
+    // Before sending media, no TWCC feedback has been received.
+    let initial = wait_for_peer_stats(&mut l, &mut r, true, |_| true)?;
+    assert_eq!(initial.last_twcc_received_at, None);
+
+    let pt = l.params_opus().pt();
+    let payload = vec![1_u8; 80];
+    let mut seq = 0_u64;
+    let send_until = |l: &mut TestRtc,
+                      r: &mut TestRtc,
+                      seq: &mut u64,
+                      limit: Duration,
+                      predicate: &dyn Fn(&PeerStats) -> bool|
+     -> Result<PeerStats, RtcError> {
+        loop {
+            let wallclock = l.start + l.duration();
+            let time = Duration::from_millis(20 * *seq).into();
+            l.writer(mid)
+                .unwrap()
+                .write(pt, wallclock, time, payload.clone())?;
+            *seq += 1;
+            progress(l, r)?;
+
+            if let Some(stats) = l.events.iter().rev().find_map(|(_, e)| {
+                if let Event::PeerStats(stats) = e {
+                    predicate(stats).then(|| stats.clone())
+                } else {
+                    None
+                }
+            }) {
+                return Ok(stats);
+            }
+            assert!(
+                l.duration() < limit,
+                "timed out waiting for PeerStats while sending media"
+            );
+        }
+    };
+
+    // Send media until PeerStats reports a TWCC feedback arrival time.
+    let first_stats = send_until(&mut l, &mut r, &mut seq, Duration::from_secs(5), &|s| {
+        s.last_twcc_received_at.is_some()
+    })?;
+    let first_twcc = first_stats.last_twcc_received_at.unwrap();
+    assert!(first_twcc <= first_stats.timestamp);
+
+    // Continued sending advances last_twcc_received_at as newer TWCC reports arrive.
+    let second_stats = send_until(&mut l, &mut r, &mut seq, Duration::from_secs(5), &|s| {
+        s.last_twcc_received_at > Some(first_twcc)
+    })?;
+    let second_twcc = second_stats.last_twcc_received_at.unwrap();
+    assert!(second_twcc > first_twcc);
+    assert!(second_twcc <= second_stats.timestamp);
+
+    // Drop incoming packets to L so no further TWCC feedback arrives while L keeps sending.
+    l.set_netem(netem::NetemConfig::new().loss(netem::RandomLoss::new(netem::Probability::ONE)));
+    let after_cut = wait_for_peer_stats(&mut l, &mut r, true, |s| {
+        s.timestamp > second_stats.timestamp + Duration::from_millis(100)
+    })?;
+    let frozen_twcc = after_cut.last_twcc_received_at.unwrap();
+    assert!(frozen_twcc >= second_twcc);
+
+    // Further stats ticks retain the last received TWCC time without advancing.
+    let later = send_until(&mut l, &mut r, &mut seq, Duration::from_secs(10), &|s| {
+        s.timestamp >= after_cut.timestamp + Duration::from_millis(400)
+    })?;
+    assert_eq!(later.last_twcc_received_at, Some(frozen_twcc));
+
+    Ok(())
+}
+
 fn wait_for_peer_stats(
     l: &mut TestRtc,
     r: &mut TestRtc,
